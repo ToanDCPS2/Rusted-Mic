@@ -22,7 +22,7 @@ fn default_ratings() -> HashMap<String, i32> {
 pub const SONG_METADATA_VERSION_RULE: &str = "2.2.x";
 
 /// Port of `SongMetadata`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SongMetadata {
     pub version: String,
@@ -30,13 +30,13 @@ pub struct SongMetadata {
     pub song_name: String,
     #[serde(default = "unknown")]
     pub artist: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charter: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub divisions: Option<i32>,
     #[serde(default)]
     pub looped: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offsets: Option<SongOffsets>,
     pub play_data: SongPlayData,
     #[serde(default)]
@@ -79,7 +79,7 @@ pub struct SongTimeChange {
     #[serde(rename = "t")]
     pub time_stamp: f64,
     /// Time in beats. Recomputed by the conductor when mapped.
-    #[serde(rename = "b", default)]
+    #[serde(rename = "b", default, skip_serializing_if = "Option::is_none")]
     pub beat_time: Option<f64>,
     #[serde(rename = "bpm")]
     pub bpm: f64,
@@ -105,16 +105,16 @@ impl SongTimeChange {
 }
 
 /// Port of `SongOffsets`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SongOffsets {
     #[serde(default)]
     pub instrumental: f64,
-    #[serde(default)]
+    #[serde(default, serialize_with = "super::sorted_map")]
     pub alt_instrumentals: HashMap<String, f64>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "super::sorted_map")]
     pub vocals: HashMap<String, f64>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "super::sorted_nested_map")]
     pub alt_vocals: HashMap<String, HashMap<String, f64>>,
 }
 
@@ -140,7 +140,7 @@ impl SongOffsets {
 }
 
 /// Port of `SongPlayData`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SongPlayData {
     #[serde(default)]
@@ -152,13 +152,13 @@ pub struct SongPlayData {
     pub stage: String,
     #[serde(default)]
     pub note_style: String,
-    #[serde(default = "default_ratings")]
+    #[serde(default = "default_ratings", serialize_with = "super::ordered_difficulty_map")]
     pub ratings: HashMap<String, i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub album: Option<String>,
-    #[serde(default, rename = "discordRPCImage")]
+    #[serde(default, rename = "discordRPCImage", skip_serializing_if = "Option::is_none")]
     pub discord_rpc_image: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticker_pack: Option<String>,
     #[serde(default)]
     pub preview_start: f64,
@@ -167,7 +167,7 @@ pub struct SongPlayData {
 }
 
 /// Port of `SongCharacterData`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SongCharacterData {
     #[serde(default)]
@@ -181,8 +181,8 @@ pub struct SongCharacterData {
     pub instrumental: String,
     #[serde(default)]
     pub alt_instrumentals: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opponent_vocals: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_vocals: Option<Vec<String>>,
 }

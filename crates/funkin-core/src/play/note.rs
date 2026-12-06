@@ -1,35 +1,31 @@
 //! Runtime note state (port of the logic-relevant fields of `NoteSprite` / `SustainTrail`).
 
-use crate::constants::HIT_WINDOW_MS;
+use crate::constants::{HIT_WINDOW_MS, KEY_COUNT, MAX_KEY_COUNT};
 use crate::song::SongNoteData;
 
-/// Lanes in strumline order.
+/// A lane in strumline order: 0..4 are left, down, up, right; strumlines with
+/// more keys (`Strumline.KEY_COUNT`) go up to [`MAX_KEY_COUNT`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum NoteDirection {
-    Left = 0,
-    Down = 1,
-    Up = 2,
-    Right = 3,
-}
+pub struct NoteDirection(u8);
 
+#[allow(non_upper_case_globals)]
 impl NoteDirection {
+    pub const Left: NoteDirection = NoteDirection(0);
+    pub const Down: NoteDirection = NoteDirection(1);
+    pub const Up: NoteDirection = NoteDirection(2);
+    pub const Right: NoteDirection = NoteDirection(3);
     pub const ALL: [NoteDirection; 4] = [Self::Left, Self::Down, Self::Up, Self::Right];
 
     pub fn from_index(i: usize) -> Option<Self> {
-        Self::ALL.get(i).copied()
+        (i < MAX_KEY_COUNT).then_some(Self(i as u8))
     }
     pub fn index(self) -> usize {
-        self as usize
+        self.0 as usize
     }
-    /// Lowercase name, as used by animation and asset names.
+    /// Lowercase name of the 4-key direction this lane sings (lane % 4), as
+    /// used by animation and asset names.
     pub fn name(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Down => "down",
-            Self::Up => "up",
-            Self::Right => "right",
-        }
+        ["left", "down", "up", "right"][self.0 as usize % 4]
     }
 }
 
@@ -90,8 +86,13 @@ pub struct WindowResult {
 
 impl PlayNote {
     pub fn new(data: SongNoteData, flags: NoteKindFlags) -> Self {
-        let direction =
-            NoteDirection::from_index(data.direction()).expect("direction is always 0..4");
+        Self::with_keys(data, flags, KEY_COUNT)
+    }
+
+    /// A note on a strumline of `keys` lanes (lane = `data % keys`).
+    pub fn with_keys(data: SongNoteData, flags: NoteKindFlags, keys: usize) -> Self {
+        let keys = keys.clamp(1, MAX_KEY_COUNT) as i32;
+        let direction = NoteDirection(data.data.rem_euclid(keys) as u8);
         let hold = data.is_hold().then_some(HoldState {
             full_sustain_length: data.length,
             sustain_length: data.length,

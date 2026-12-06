@@ -251,7 +251,7 @@ pub fn screenshot_dir() -> PathBuf {
 }
 
 /// `DateUtil.generateTimestamp`, in local time.
-fn timestamp() -> String {
+pub(crate) fn timestamp() -> String {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::SystemInformation::GetLocalTime;
@@ -275,6 +275,40 @@ fn timestamp() -> String {
         let y = yoe + era * 400 + i64::from(m <= 2);
         format!("{y:04}-{m:02}-{d:02} {:02}-{:02}-{:02}", secs / 3600, secs / 60 % 60, secs % 60)
     }
+}
+
+/// `Date.toString` of a Unix time, local: `YYYY-MM-DD HH:MM:SS`.
+pub(crate) fn format_local_time(secs: i64) -> String {
+    #[cfg(not(windows))]
+    let offset = 0i64;
+    #[cfg(windows)]
+    let offset = unsafe {
+        use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+        let (mut l, mut u) = (std::mem::zeroed(), std::mem::zeroed());
+        GetLocalTime(&mut l);
+        GetSystemTime(&mut u);
+        let mins = |t: &windows_sys::Win32::Foundation::SYSTEMTIME| t.wDay as i64 * 1440 + t.wHour as i64 * 60 + t.wMinute as i64;
+        let mut d = mins(&l) - mins(&u);
+        // Across a month boundary the day numbers jump.
+        if d > 14 * 60 {
+            d -= 1440 * ((d + 720) / 1440);
+        } else if d < -14 * 60 {
+            d += 1440 * ((-d + 720) / 1440);
+        }
+        d * 60
+    };
+    let s = secs + offset;
+    let (days, rem) = (s.div_euclid(86400), s.rem_euclid(86400));
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, rem / 60 % 60, rem % 60)
 }
 
 const PREVIEW_INITIAL_DELAY: f32 = 0.25;

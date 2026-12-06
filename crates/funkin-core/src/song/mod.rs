@@ -15,6 +15,8 @@
 //! ```
 
 mod chart;
+pub mod fnfc;
+pub mod importer;
 mod level;
 mod metadata;
 mod registry;
@@ -23,6 +25,107 @@ pub use chart::*;
 pub use level::*;
 pub use metadata::*;
 pub use registry::*;
+
+/// `SongRegistry.SONG_METADATA_VERSION`: what the chart editor writes.
+pub const SONG_METADATA_VERSION: &str = "2.2.4";
+/// `SongRegistry.SONG_CHART_DATA_VERSION`.
+pub const SONG_CHART_DATA_VERSION: &str = "2.0.0";
+
+/// `SongRegistry.DEFAULT_GENERATEDBY` (`'${Constants.TITLE} - ${Constants.VERSION}'`).
+pub fn default_generated_by() -> String {
+    format!("Rusted Mic - {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Maps keyed by difficulty are written in `Constants.DEFAULT_DIFFICULTY_LIST_FULL`
+/// order, then the rest alphabetically (json2object's `@:order`).
+pub(crate) fn ordered_difficulty_map<S: serde::Serializer, V: serde::Serialize>(
+    map: &std::collections::HashMap<String, V>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_by_key(|k| {
+        let i = crate::constants::DEFAULT_DIFFICULTY_LIST_FULL
+            .iter()
+            .position(|d| d == k)
+            .unwrap_or(usize::MAX);
+        (i, (*k).clone())
+    });
+    let mut m = s.serialize_map(Some(keys.len()))?;
+    for k in keys {
+        m.serialize_entry(k, &map[k])?;
+    }
+    m.end()
+}
+
+/// Serialize a map with its keys sorted, so saved files don't depend on hash order.
+pub(crate) fn sorted_map<S: serde::Serializer, V: serde::Serialize>(
+    map: &std::collections::HashMap<String, V>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&map.iter().collect::<std::collections::BTreeMap<_, _>>(), s)
+}
+
+/// [`sorted_map`] for a map of maps.
+pub(crate) fn sorted_nested_map<S: serde::Serializer, V: serde::Serialize>(
+    map: &std::collections::HashMap<String, std::collections::HashMap<String, V>>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    let sorted: std::collections::BTreeMap<_, std::collections::BTreeMap<_, _>> =
+        map.iter().map(|(k, v)| (k, v.iter().collect())).collect();
+    serde::Serialize::serialize(&sorted, s)
+}
+
+/// Serialize like json2object's `JsonWriter.write(data, ' ')`: pretty, one-space indent.
+pub fn to_json_pretty<T: serde::Serialize>(value: &T) -> String {
+    let mut out = Vec::new();
+    let fmt = serde_json::ser::PrettyFormatter::with_indent(b" ");
+    let mut ser = serde_json::Serializer::with_formatter(&mut out, fmt);
+    // Only fails for non-string map keys, which these types don't have.
+    value.serialize(&mut ser).expect("song data serializes");
+    String::from_utf8(out).expect("serde_json writes UTF-8")
+}
+
+impl SongMetadata {
+    /// Port of `SongMetadata.serialize` (the version and `generatedBy` are the caller's).
+    pub fn serialize_json(&self) -> String {
+        to_json_pretty(self)
+    }
+
+    /// Parse `<id>-metadata[-<variation>].json` text, checking its version.
+    pub fn parse_json(text: &str, name: &str, variation: &str) -> Result<Self, SongError> {
+        let path = std::path::PathBuf::from(name);
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut meta: SongMetadata =
+            serde_json::from_str(text).map_err(|source| SongError::Parse { path: path.clone(), source })?;
+        check_version(&path, &meta.version, SONG_METADATA_VERSION_RULE)?;
+        meta.variation = variation.to_owned();
+        Ok(meta)
+    }
+}
+
+impl SongChartData {
+    /// Port of `SongChartData.serialize`.
+    pub fn serialize_json(&self) -> String {
+        to_json_pretty(self)
+    }
+
+    /// Parse `<id>-chart[-<variation>].json` text, checking its version. Notes
+    /// and events come back sorted by time.
+    pub fn parse_json(text: &str, name: &str, variation: &str) -> Result<Self, SongError> {
+        let path = std::path::PathBuf::from(name);
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let mut chart: SongChartData =
+            serde_json::from_str(text).map_err(|source| SongError::Parse { path: path.clone(), source })?;
+        check_version(&path, &chart.version, SONG_CHART_DATA_VERSION_RULE)?;
+        chart.variation = variation.to_owned();
+        for notes in chart.notes.values_mut() {
+            notes.sort_by(|a, b| a.time.total_cmp(&b.time));
+        }
+        chart.events.sort_by(|a, b| a.time.total_cmp(&b.time));
+        Ok(chart)
+    }
+}
 
 use thiserror::Error;
 

@@ -12,6 +12,16 @@ pub const DEFAULT_CAMERA_FOLLOW_RATE: f64 = 0.04;
 /// Camera bops are skipped when the HUD is already zoomed past this.
 const MAX_RELATIVE_CAM_ZOOM: f64 = 1.35;
 
+/// Whether `FlxEase` has a function of this exact name (`Reflect.field`);
+/// song events with any other ease do nothing.
+pub fn ease_exists(name: &str) -> bool {
+    if name == "linear" {
+        return true;
+    }
+    let Some(base) = ["InOut", "In", "Out"].iter().find_map(|d| name.strip_suffix(d)) else { return false };
+    matches!(base, "quad" | "cube" | "quart" | "quint" | "smoothStep" | "smootherStep" | "sine" | "bounce" | "circ" | "expo" | "back" | "elastic")
+}
+
 /// Port of the `FlxEase` functions used by song events.
 pub fn ease(name: &str, t: f64) -> f64 {
     use std::f64::consts::PI;
@@ -127,6 +137,9 @@ pub struct GameCamera {
     shake: Option<(f64, f64)>,
     /// This frame's shake offset in screen pixels.
     pub shake_offset: [f64; 2],
+    /// `camHUD.shake(...)`: (intensity, seconds left), and this frame's offset.
+    hud_shake: Option<(f64, f64)>,
+    pub hud_shake_offset: [f64; 2],
     /// `FlxCamera.targetOffset`: added to the follow point.
     pub target_offset: [f64; 2],
     rng: u64,
@@ -151,6 +164,8 @@ impl GameCamera {
             zoom_tween: None,
             shake: None,
             shake_offset: [0.0; 2],
+            hud_shake: None,
+            hud_shake_offset: [0.0; 2],
             target_offset: [0.0; 2],
             rng: 0x9E37_79B9_7F4A_7C15,
         }
@@ -174,6 +189,9 @@ impl GameCamera {
     /// `FocusCamera`: `duration_sec == None` means CLASSIC (just move the follow point).
     pub fn focus(&mut self, x: f64, y: f64, duration_sec: Option<f64>, ease_name: &str) {
         self.follow_point = [x, y];
+        // `resetCamera` (now, or when the tween ends) clears `targetOffset`;
+        // the camera isn't following during the tween, so clearing it now is the same.
+        self.target_offset = [0.0; 2];
         match duration_sec {
             None => self.follow_tween = None,
             Some(d) if d <= 0.0 => self.snap(),
@@ -227,6 +245,11 @@ impl GameCamera {
         self.shake = Some((intensity, duration));
     }
 
+    /// `camHUD.shake(intensity, duration)`.
+    pub fn shake_hud(&mut self, intensity: f64, duration: f64) {
+        self.hud_shake = Some((intensity, duration));
+    }
+
     fn rand_signed(&mut self) -> f64 {
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
@@ -244,6 +267,16 @@ impl GameCamera {
                 self.shake = Some((i, left - elapsed));
                 let z = self.zoom();
                 self.shake_offset = [self.rand_signed() * i * self.view_w * z, self.rand_signed() * i * self.view_h * z];
+            }
+        }
+        self.hud_shake_offset = [0.0; 2];
+        if let Some((i, left)) = self.hud_shake {
+            if left <= 0.0 {
+                self.hud_shake = None;
+            } else {
+                self.hud_shake = Some((i, left - elapsed));
+                let z = self.hud_zoom;
+                self.hud_shake_offset = [self.rand_signed() * i * self.view_w * z, self.rand_signed() * i * self.view_h * z];
             }
         }
     }
@@ -308,6 +341,8 @@ mod tests {
             assert!((ease(n, 1.0) - 1.0).abs() < 1e-6, "{n} at 1");
         }
         assert!(ease("quadIn", 0.5) < 0.5 && ease("quadOut", 0.5) > 0.5);
+        assert!(ease_exists("linear") && ease_exists("expoInOut") && ease_exists("smoothStepOut"));
+        assert!(!ease_exists("CLASSIC") && !ease_exists("quad") && !ease_exists("quadin") && !ease_exists("wobbleIn"));
     }
 
     #[test]

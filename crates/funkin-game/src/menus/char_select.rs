@@ -5,8 +5,6 @@
 //! The first visit plays the lights video (`IntroSubState`), then every
 //! unlocked character not seen yet gets its unlock animation (`unLock`).
 //!
-//! Not ported: the nametag's mosaic shader and the music's pitch bend on
-//! confirm.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -131,6 +129,10 @@ pub struct CharSelect {
     gradient: Option<TexId>,
     selector: Option<TexId>,
     nametags: HashMap<String, Option<TexId>>,
+    /// `MosaicEffect` (`shaders/mosaic.frag`) and when the nametag last
+    /// switched with its mosaic sequence.
+    mosaic: Option<String>,
+    mosaic_at: Option<f32>,
     crowd: Option<(AnimateAtlas, Play)>,
     stage: Option<(AnimateAtlas, Play)>,
     speakers: Option<(AnimateAtlas, Play)>,
@@ -362,6 +364,8 @@ impl CharSelect {
             gradient: tex(gfx, assets, "freeplay/transitionGradient"),
             selector: tex(gfx, assets, "charSelect/charSelector"),
             nametags,
+            mosaic: funkin_core::vfs::read_to_string(&assets.root().join("shaders").join("mosaic.frag")).map_err(|e| log::warn!("mosaic shader: {e}")).ok(),
+            mosaic_at: None,
             crowd: load_whole(gfx, assets, "charSelect/crowd"),
             stage: load_whole(gfx, assets, "charSelect/charSelectStage"),
             speakers: load_whole(gfx, assets, "charSelect/charSelectSpeakers"),
@@ -540,6 +544,7 @@ impl CharSelect {
         self.save_dirty = true;
         // set curChar without its setter: no slide, the static stops.
         self.cur_char = id;
+        self.mosaic_at = Some(self.time);
         if let Some(l) = self.static_loop.take() {
             audio.stop_sfx(l.id);
         }
@@ -592,12 +597,29 @@ impl CharSelect {
         }
     }
 
+    /// `Nametag.switchChar`'s mosaic: `shaderEffect()` (blocks of a tenth,
+    /// then 1/73 by 1/6, at 30 fps), then 2/30 s later `shaderEffect(true)`
+    /// (clear, 1/27 by 1/26, a tenth, clear). `w`, `h`: the graphic's size.
+    fn mosaic_block(&self, w: f32, h: f32) -> Option<[f32; 2]> {
+        let step = ((self.time - self.mosaic_at?) * 30.0).floor() as i32;
+        if w <= 1.0 {
+            return None;
+        }
+        match step {
+            0 | 4 => Some([w / 10.0, h / 10.0]),
+            1 => Some([w / 73.0, h / 6.0]),
+            3 => Some([w / 27.0, h / 26.0]),
+            _ => None,
+        }
+    }
+
     /// `set_curChar`.
     fn set_cur_char(&mut self, audio: &Audio, value: &str) {
         if self.cur_char == value {
             return;
         }
         self.cur_char = value.to_owned();
+        self.mosaic_at = Some(self.time);
         if value == "locked" {
             if let (Some(s), None) = (&self.sfx_static, &self.static_loop) {
                 self.static_loop = Some(StaticLoop { id: audio.play_sfx_tracked(s.clone(), 0.6), started: self.time });
@@ -680,7 +702,9 @@ impl CharSelect {
         self.spam = [false; 4];
         self.confirmed = true;
         self.sfx(audio, &self.sfx_confirm, 1.0);
-        music.fade(music.volume(), 0.0, 1.5);
+        // The music winds down: pitch to 0.1 over 1 s, volume out over 1.5 s.
+        music.pitch_to(0.1, 1.0, "quadInOut");
+        music.fade_eased(0.0, 1.5, "quadInOut");
         self.play_player("select", false);
         self.play_gf("confirm", true);
         self.pressed_select = true;
@@ -694,7 +718,8 @@ impl CharSelect {
 
     fn deselect(&mut self, music: &mut Music) {
         self.confirmed = false;
-        music.fade(music.volume(), 1.0, 1.0);
+        music.pitch_to(1.0, 1.0, "quartInOut");
+        music.fade_eased(1.0, 1.0, "quartInOut");
         self.play_player("deselect", false);
         self.play_gf("deselect", false);
         self.pressed_select = false;
@@ -1071,7 +1096,16 @@ impl CharSelect {
         if let Some(Some(tag)) = self.nametags.get(&self.cur_char) {
             let (w, h) = gfx.texture_size(*tag);
             let (dw, dh) = (w * 0.77, h * 0.77);
+            let shader = self.mosaic_block(w, h).and_then(|b| Some((gfx.shader_program(self.mosaic.as_deref()?, false).ok()?, b)));
+            if let Some((id, [bw, bh])) = shader {
+                let mut params = crate::gfx::shader::ShaderParams::default();
+                params.set("uBlocksize", vec![bw as f64, bh as f64]);
+                gfx.set_shader(Some((id, &params, Default::default())));
+            }
             gfx.image(*tag, [0.0, 0.0, w, h], 1008.0 - dw / 2.0, tag_y - dh / 2.0, dw, dh, WHITE);
+            if shader.is_some() {
+                gfx.set_shader(None);
+            }
         }
 
         self.draw_cursors(gfx, exit);

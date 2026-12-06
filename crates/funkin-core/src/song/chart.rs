@@ -9,15 +9,15 @@ use crate::constants::KEY_COUNT;
 pub const SONG_CHART_DATA_VERSION_RULE: &str = "2.0.x";
 
 /// Port of `SongChartData`. Holds every difficulty of one variation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SongChartData {
     pub version: String,
-    #[serde(default)]
+    #[serde(default, serialize_with = "super::ordered_difficulty_map")]
     pub scroll_speed: HashMap<String, f64>,
     #[serde(default)]
     pub events: Vec<SongEventData>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "super::ordered_difficulty_map")]
     pub notes: HashMap<String, Vec<SongNoteData>>,
     #[serde(default)]
     pub generated_by: String,
@@ -107,7 +107,7 @@ pub struct SongEventData {
     pub time: f64,
     #[serde(rename = "e")]
     pub event_kind: String,
-    #[serde(rename = "v", default)]
+    #[serde(rename = "v", default, skip_serializing_if = "serde_json::Value::is_null")]
     pub value: serde_json::Value,
 }
 

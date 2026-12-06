@@ -8,9 +8,7 @@ use funkin_core::stage::{load_character, load_stage, StageCharacter, StageData};
 
 use crate::actor::Actor;
 use crate::assets::Assets;
-use crate::audio::Pcm;
 use crate::gfx::Gfx;
-use crate::spectrum::Analyzer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CharType {
@@ -37,12 +35,7 @@ pub struct Character {
 }
 
 fn dir_upper(d: NoteDirection) -> &'static str {
-    match d {
-        NoteDirection::Left => "LEFT",
-        NoteDirection::Down => "DOWN",
-        NoteDirection::Up => "UP",
-        NoteDirection::Right => "RIGHT",
-    }
+    ["LEFT", "DOWN", "UP", "RIGHT"][d.index() % 4]
 }
 
 /// `CharacterDataParser.fetchCharacter(id)`: a character on its own, not in a
@@ -64,7 +57,24 @@ pub fn character_actor(gfx: &mut Gfx, assets: &Assets, id: &str) -> Result<Actor
 }
 
 impl Character {
-    fn load(gfx: &mut Gfx, assets: &Assets, id: &str, kind: CharType, slot: &StageCharacter) -> Result<Self, String> {
+    /// `CharacterPlayer.loadCharacter` (the chart editor's preview toolboxes):
+    /// scaled to 0.5 (pixel characters 6x that), BF flipped, top-left corner at
+    /// (0, 0). Returns the character and its display name.
+    pub fn preview(gfx: &mut Gfx, assets: &Assets, id: &str, kind: CharType) -> Result<(Self, String), String> {
+        let data = load_character(&assets.root, id).map_err(|e| e.to_string())?;
+        let target = if data.is_pixel { 0.5 * 6.0 } else { 0.5 };
+        let slot = StageCharacter { z_index: 0, position: [0.0, 0.0], camera_offsets: [0.0, 0.0], scale: target / data.scale.max(1e-6), scroll: [1.0, 1.0] };
+        let mut c = Self::load(gfx, assets, id, kind, &slot, false)?;
+        c.actor.x = 0.0;
+        c.actor.y = 0.0;
+        c.original = [0.0, 0.0];
+        let name = if data.name.is_empty() { id.to_owned() } else { data.name.clone() };
+        Ok((c, name))
+    }
+
+    /// `fresh`: a character a script fetched and added mid-song, whose hitbox
+    /// V-Slice takes before its idle frame shows (the sheet's first frame).
+    fn load(gfx: &mut Gfx, assets: &Assets, id: &str, kind: CharType, slot: &StageCharacter, fresh: bool) -> Result<Self, String> {
         let data = load_character(&assets.root, id).map_err(|e| e.to_string())?;
         let mut actor = Actor::animated(
             gfx,
@@ -85,6 +95,12 @@ impl Character {
         // resetCharacter: dance into the idle, then updateHitbox against it.
         actor.bop(true);
         actor.update_hitbox();
+        // MultiSparrowCharacter: the combined sheet's hitbox stays on its first
+        // frame for placement (Indie Cross's bf offsets rely on it), as does a
+        // fresh character's.
+        if fresh || data.render_type == "multisparrow" {
+            actor.first_frame_hitbox();
+        }
 
         // Stage.addCharacter + BaseCharacter.setScale: feet on the stage position.
         let s = (data.scale * slot.scale) as f32;
@@ -168,13 +184,23 @@ impl Character {
     /// `BaseCharacter.onUpdate`. `sustaining`: this side is holding a sustain note;
     /// `keys_held`: the player is holding any note key (`isHoldingNote`).
     pub fn update(&mut self, elapsed: f64, step_ms: f64, sustaining: bool, keys_held: bool) {
+        let was_finished = self.actor.finished();
         self.actor.update(elapsed as f32);
+        let cur = self.actor.current().to_owned();
+        // onAnimationFinished: back to the idle straight after an `-end`, combo or drop animation.
+        if !was_finished
+            && self.actor.finished()
+            && ((cur.ends_with("-end") && !cur.starts_with("idle") && !cur.starts_with("dance")) || cur.starts_with("combo") || cur.starts_with("drop"))
+        {
+            self.dance(true);
+        }
         let cur = self.actor.current().to_owned();
         if self.actor.finished() && !cur.ends_with("-hold") && self.actor.has_anim(&format!("{cur}-hold")) {
             self.actor.play(&format!("{cur}-hold"), false, false);
         }
-        if sustaining {
-            // PlayState keeps the hold timer at zero while a sustain is held.
+        // PlayState zeroes the hold timer while a sustain is held: always for
+        // the opponent, for BF only in botplay (no keys down while it sustains).
+        if sustaining && (self.kind != CharType::Bf || !keys_held) {
             self.hold_timer = 0.0;
         }
         if self.is_singing() {
@@ -183,7 +209,7 @@ impl Character {
             if self.actor.current().ends_with("miss") {
                 sing_sec *= 2.0;
             }
-            let should_stop = if self.kind == CharType::Bf { !(keys_held || sustaining) } else { true };
+            let should_stop = if self.kind == CharType::Bf { !keys_held } else { true };
             if self.hold_timer > sing_sec && should_stop {
                 self.hold_timer = 0.0;
                 let cur = self.actor.current().to_owned();
@@ -207,83 +233,22 @@ impl Character {
             self.actor.play(&n, true, true);
         }
     }
-}
 
-/// Nene's A-Bot speaker (port of `NeneBaseCharacter.setupAbot` and `ABotVis`):
-/// the speaker body bumps when its owner dances, the eyes follow `FocusCamera`,
-/// and seven bars show the instrumental's spectrum. Indices point into `props`.
-struct ABot {
-    owner: usize,
-    owner_bops: u32,
-    body: usize,
-    pupil: usize,
-    bars: Vec<usize>,
-    analyzer: Analyzer<7>,
-}
-
-impl ABot {
-    /// Characters whose scripts add an A-Bot, with its offset from the character.
-    fn offset_for(id: &str) -> Option<[f32; 2]> {
-        match id {
-            "otis-speaker" => Some([170.0, 455.0]),
-            _ if id.starts_with("nene") && !id.contains("pixel") => Some([-95.0, 384.0]),
-            _ => None,
+    /// `playComboDropAnimation`: the highest `drop{n}` with n <= the combo lost.
+    pub fn combo_drop(&mut self, combo: u32) {
+        let best = self
+            .actor
+            .anim_names()
+            .filter_map(|n| n.strip_prefix("drop").and_then(|c| c.parse::<u32>().ok()))
+            .filter(|&c| combo >= c)
+            .max();
+        if let Some(c) = best {
+            self.actor.play(&format!("drop{c}"), true, true);
         }
     }
-
-    fn build(gfx: &mut Gfx, assets: &Assets, owner: usize, c: &Character, id: &str, props: &mut Vec<Actor>) -> Result<Self, String> {
-        let [ox, oy] = Self::offset_for(id).ok_or("no a-bot")?;
-        let a = &c.actor;
-        let x = a.x + ox + a.global_offsets[0] * a.scale[0];
-        let y = a.y + oy + a.global_offsets[1] * a.scale[1];
-        let z = a.z_index - 10;
-        let dark = id.ends_with("-dark");
-        let system = if dark { "shared:characters/abot/dark/abotSystem" } else { "shared:characters/abot/abotSystem" };
-
-        let place = |mut p: Actor, px: f32, py: f32, pz: i32| {
-            p.x = px;
-            p.y = py;
-            p.z_index = pz;
-            p
-        };
-        let body = Actor::animated(gfx, assets, "abot", "animateatlas", system, None, &[], true)?;
-        let mut stereo = Actor::image(gfx, assets, "stereoBG", "shared:characters/abot/stereoBG", None, true)?;
-        if dark {
-            stereo.color = [0x61 as f32 / 255.0, 0x67 as f32 / 255.0, 0x85 as f32 / 255.0, 1.0];
-        }
-        let eyes = Actor::solid("eyeWhites", [1.0; 4], 160.0, 60.0);
-        let pupil = Actor::animated(gfx, assets, "abotPupil", "animateatlas", "shared:characters/abot/systemEyes", None, &[], true)?;
-
-        let base = props.len();
-        props.push(place(body, x, y, z));
-        props.push(place(stereo, x + 150.0, y + 30.0, z - 8));
-        props.push(place(eyes, x + 40.0, y + 250.0, z - 10));
-        props.push(place(pupil, x + 50.0, y + 238.0, z - 10 + 5));
-
-        // ABotVis: bars at cumulative offsets from (abot + 207, abot + 84).
-        const POS_X: [f32; 7] = [0.0, 59.0, 56.0, 66.0, 54.0, 52.0, 51.0];
-        const POS_Y: [f32; 7] = [0.0, -8.0, -3.5, -0.4, 0.5, 4.7, 7.0];
-        let mut bars = Vec::new();
-        for i in 1..=7usize {
-            let data: funkin_core::stage::AnimationData = serde_json::from_value(serde_json::json!({
-                "name": "VIZ", "prefix": format!("viz{i}0"), "frameRate": 0
-            }))
-            .map_err(|e| e.to_string())?;
-            let mut bar = Actor::animated(gfx, assets, "abotViz", "sparrow", "shared:characters/abot/aBotViz", None, &[data], true)?;
-            bar.play("VIZ", true, false);
-            bar.visible = false;
-            if dark {
-                bar.color = [0.62, 0.62, 0.72, 1.0];
-            }
-            let bx = x + 207.0 + POS_X[..i].iter().sum::<f32>();
-            let by = y + 84.0 + POS_Y[..i].iter().sum::<f32>();
-            bars.push(props.len());
-            props.push(place(bar, bx, by, z - 1));
-        }
-        Ok(Self { owner, owner_bops: a.bops, body: base, pupil: base + 3, bars, analyzer: Analyzer::default() })
-    }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Slot {
     Prop(usize),
     Char(usize),
@@ -345,12 +310,21 @@ pub struct World {
     /// Indexed by `CharType as usize` order: bf, dad, gf.
     pub chars: [Option<Character>; 3],
     order: Vec<Slot>,
+    /// When each slot was last added: equal zIndexes draw in add order, as
+    /// Flixel's stable `sort(byZIndex)` over `members` keeps them.
+    added: std::collections::HashMap<Slot, u64>,
+    next_added: u64,
+    /// HUD icons to swap in (`addCharacter` as bf / dad, or a fetched
+    /// character's `initHealthIcon(isOpponent)`): side (0 player, 1 opponent)
+    /// and character id.
+    pub swapped: Vec<(usize, String)>,
     pub camera: GameCamera,
-    abot: Option<ABot>,
     /// Camera bops on the beat (`Preferences.zoomCamera`).
     pub zoom_camera: bool,
     trails: Vec<Trail>,
     pub(crate) singers: Vec<PropSinger>,
+    /// The last `FocusCamera` target (0 player, 1 opponent, 2 girlfriend, -1 a point).
+    pub focus_char: i64,
 }
 
 fn parse_color(s: &str) -> Option<[f32; 4]> {
@@ -412,20 +386,9 @@ impl World {
         ];
         for (i, (kind, id, slot)) in slots.into_iter().enumerate() {
             let (Some(slot), false) = (slot, id.is_empty()) else { continue };
-            match Character::load(gfx, assets, id, kind, slot) {
+            match Character::load(gfx, assets, id, kind, slot, false) {
                 Ok(c) => chars[i] = Some(c),
                 Err(e) => log::warn!("character {id}: {e}"),
-            }
-        }
-
-        let mut abot = None;
-        for (i, id) in [bf, dad, gf].into_iter().enumerate() {
-            if let (Some(c), Some(_)) = (&chars[i], ABot::offset_for(id)) {
-                match ABot::build(gfx, assets, i, c, id, &mut props) {
-                    Ok(a) => abot = Some(a),
-                    Err(e) => log::warn!("a-bot: {e}"),
-                }
-                break;
             }
         }
 
@@ -444,7 +407,10 @@ impl World {
         }
         camera.snap();
 
-        Ok(Self { stage, props, screen: Vec::new(), extra_cams: Vec::new(), cam_order: vec![0, 1, 2], chars, order: order.into_iter().map(|(_, s)| s).collect(), camera, abot, zoom_camera: true, trails: Vec::new(), singers: Vec::new() })
+        let order: Vec<Slot> = order.into_iter().map(|(_, s)| s).collect();
+        let added: std::collections::HashMap<Slot, u64> = order.iter().enumerate().map(|(n, s)| (*s, n as u64)).collect();
+        let next_added = order.len() as u64;
+        Ok(Self { stage, props, screen: Vec::new(), extra_cams: Vec::new(), cam_order: vec![0, 1, 2], chars, order, added, next_added, swapped: Vec::new(), camera, zoom_camera: true, trails: Vec::new(), singers: Vec::new(), focus_char: 0 })
     }
 
     /// No stage: a container for sprites outside a song (the results screen).
@@ -458,11 +424,14 @@ impl World {
             cam_order: vec![0, 1, 2],
             chars: [None, None, None],
             order: Vec::new(),
+            added: std::collections::HashMap::new(),
+            next_added: 0,
+            swapped: Vec::new(),
             camera: GameCamera::new(1.0, 1280.0, 720.0),
-            abot: None,
             zoom_camera: false,
             trails: Vec::new(),
             singers: Vec::new(),
+            focus_char: 0,
         }
     }
 
@@ -474,7 +443,7 @@ impl World {
             Slot::Trail(i) => w.trails[*i].z,
         };
         let mut order = std::mem::take(&mut self.order);
-        order.sort_by_key(|s| z(s, self));
+        order.sort_by_key(|s| (z(s, self), self.added.get(s).copied().unwrap_or(0)));
         self.order = order;
     }
 
@@ -508,16 +477,63 @@ impl World {
         let listed = self.order.iter().any(|s| matches!(s, Slot::Trail(j) if *j == i));
         if show && !listed && i < self.trails.len() {
             self.order.push(Slot::Trail(i));
+            self.added.insert(Slot::Trail(i), self.next_added);
+            self.next_added += 1;
             self.refresh();
         } else if !show {
             self.order.retain(|s| !matches!(s, Slot::Trail(j) if *j == i));
         }
     }
 
+    /// `currentStage.addCharacter(character, type)` with a character a script
+    /// fetched: it takes over that slot, placed by the stage's data for it, and
+    /// the one there before leaves the stage. `prop` is the fetched sprite,
+    /// which stops drawing on its own.
+    pub fn swap_character(&mut self, gfx: &mut Gfx, assets: &Assets, slot: usize, id: &str, prop: Option<usize>) -> Result<(), String> {
+        let c = self.load_for_slot(gfx, assets, slot, id)?;
+        self.put_character(slot, c);
+        if let Some(p) = prop {
+            self.remove_prop(p);
+        }
+        Ok(())
+    }
+
+    /// A character placed by the stage's data for a slot (0 bf, 1 dad, 2 gf),
+    /// not on stage yet: [`World::put_character`] puts it there.
+    pub fn load_for_slot(&self, gfx: &mut Gfx, assets: &Assets, slot: usize, id: &str) -> Result<Character, String> {
+        let kind = [CharType::Bf, CharType::Dad, CharType::Gf][slot.min(2)];
+        let stage_slot = match kind {
+            CharType::Bf => self.stage.characters.bf.clone(),
+            CharType::Dad => self.stage.characters.dad.clone(),
+            CharType::Gf => self.stage.characters.gf.clone(),
+        }
+        .unwrap_or_else(|| serde_json::from_value(serde_json::json!({})).expect("default stage slot"));
+        Character::load(gfx, assets, id, kind, &stage_slot, true)
+    }
+
+    /// Put a character in a slot, replacing the one there (and its health icon).
+    pub fn put_character(&mut self, slot: usize, c: Character) {
+        let id = c.id.clone();
+        let listed = self.order.iter().any(|s| matches!(s, Slot::Char(j) if *j == slot));
+        self.chars[slot] = Some(c);
+        if !listed {
+            self.order.push(Slot::Char(slot));
+        }
+        self.added.insert(Slot::Char(slot), self.next_added);
+        self.next_added += 1;
+        // Stage.addCharacter calls initHealthIcon for bf and dad.
+        if slot < 2 {
+            self.swapped.push((slot, id));
+        }
+        self.refresh();
+    }
+
     /// `add(sprite)`: draw a script-made prop (sorted in by zIndex).
     pub fn add_prop(&mut self, i: usize) {
         if i < self.props.len() && !self.order.iter().any(|s| matches!(s, Slot::Prop(j) if *j == i)) {
             self.order.push(Slot::Prop(i));
+            self.added.insert(Slot::Prop(i), self.next_added);
+            self.next_added += 1;
             self.refresh();
         }
     }
@@ -570,27 +586,6 @@ impl World {
         }
         for c in self.chars.iter_mut().flatten() {
             c.on_step(step);
-        }
-        if let Some(ab) = &mut self.abot {
-            if let Some(c) = &self.chars[ab.owner] {
-                if c.actor.bops != ab.owner_bops {
-                    ab.owner_bops = c.actor.bops;
-                    // "we start on frame 1, since from Flash the symbol has a non-bumpin frame on frame 0"
-                    self.props[ab.body].play_timeline(1, None);
-                }
-            }
-        }
-    }
-
-    /// Feed the A-Bot visualizer (`ABotVis.drawFFT`).
-    pub fn update_visualizer(&mut self, pcm: &Pcm, pos_ms: f64) {
-        let Some(ab) = &mut self.abot else { return };
-        ab.analyzer.update(pcm, pos_ms);
-        for (i, &bar) in ab.bars.iter().enumerate() {
-            let level = (ab.analyzer.levels[i] * 6.0).round() as i32;
-            let b = &mut self.props[bar];
-            b.visible = level > 0;
-            b.frame_override = Some(((level - 1).clamp(0, 5) - 5).unsigned_abs() as usize);
         }
     }
 
@@ -656,7 +651,7 @@ impl World {
     }
 
     /// Song events that affect the world (`FocusCamera`, `ZoomCamera`,
-    /// `SetCameraBop`, `PlayAnimation`).
+    /// `SetCameraBop`, `PlayAnimation`, `SetTargetBopSpeed`).
     pub fn handle_event(&mut self, ev: &SongEventData, step_ms: f64) {
         let num = |m: &serde_json::Map<String, serde_json::Value>, k: &str| {
             m.get(k).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
@@ -673,13 +668,7 @@ impl World {
                 let m = ev.value_as_struct("char");
                 let (x, y) = (num(&m, "x").unwrap_or(0.0), num(&m, "y").unwrap_or(0.0));
                 let target = num(&m, "char").unwrap_or(0.0) as i64;
-                if let Some(ab) = &self.abot {
-                    match target {
-                        0 => self.props[ab.pupil].play_timeline(17, Some(30)),
-                        1 => self.props[ab.pupil].play_timeline(0, Some(17)),
-                        _ => {}
-                    }
-                }
+                self.focus_char = target;
                 let base = match target {
                     0 => self.chars[0].as_ref().map(|c| c.focus),
                     1 => self.chars[1].as_ref().map(|c| c.focus),
@@ -692,6 +681,7 @@ impl World {
                 match ease.as_str() {
                     "CLASSIC" => self.camera.focus(tx, ty, None, ""),
                     "INSTANT" => self.camera.focus(tx, ty, Some(0.0), ""),
+                    _ if !funkin_core::camera::ease_exists(&full) => log::warn!("FocusCamera: invalid ease {full}"),
                     _ => {
                         let dur = step_ms * num(&m, "duration").unwrap_or(4.0) / 1000.0;
                         self.camera.focus(tx, ty, Some(dur), &full);
@@ -703,6 +693,10 @@ impl World {
                 let zoom = num(&m, "zoom").unwrap_or(1.0);
                 let direct = text(&m, "mode").as_deref().unwrap_or("direct") == "direct";
                 let (ease, full) = ease_name(&m, "linear");
+                if ease != "INSTANT" && !funkin_core::camera::ease_exists(&full) {
+                    log::warn!("ZoomCamera: invalid ease {full}");
+                    return;
+                }
                 let dur = if ease == "INSTANT" { 0.0 } else { step_ms * num(&m, "duration").unwrap_or(4.0) / 1000.0 };
                 self.camera.zoom_to(zoom, direct, dur, &full);
             }
@@ -716,16 +710,10 @@ impl World {
             }
             "PlayAnimation" => {
                 let m = ev.value_as_struct("anim");
-                let Some(anim) = text(&m, "anim") else { return };
+                let anim = text(&m, "anim").unwrap_or_else(|| "idle".to_owned());
                 let force = m.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-                let target = text(&m, "target").unwrap_or_else(|| "bf".to_owned());
-                let idx = match target.as_str() {
-                    "boyfriend" | "bf" | "player" => Some(0),
-                    "dad" | "opponent" => Some(1),
-                    "girlfriend" | "gf" => Some(2),
-                    _ => None,
-                };
-                match idx {
+                let target = text(&m, "target").unwrap_or_else(|| "boyfriend".to_owned());
+                match char_slot(&target) {
                     Some(i) => {
                         if let Some(c) = &mut self.chars[i] {
                             c.actor.play(&anim, force, force);
@@ -738,8 +726,31 @@ impl World {
                     }
                 }
             }
+            "SetTargetBopSpeed" => {
+                let m = ev.value_as_struct("target");
+                let target = text(&m, "target").unwrap_or_else(|| "boyfriend".to_owned());
+                let rate = num(&m, "rate").unwrap_or(1.0);
+                match char_slot(&target) {
+                    Some(i) => {
+                        if let Some(c) = &mut self.chars[i] {
+                            c.actor.dance_every = rate;
+                        }
+                    }
+                    // Only `Bopper` props (a stage prop with a `danceEvery`) bop.
+                    None => {
+                        if let Some(p) = self.props.iter_mut().find(|p| p.name == target && p.dance_every != 0.0) {
+                            p.dance_every = rate;
+                        }
+                    }
+                }
+            }
             _ => {}
         }
+    }
+
+    /// The playing animation of a character slot, and whether it has finished.
+    pub fn char_anim(&self, slot: usize) -> Option<(String, bool)> {
+        self.chars.get(slot)?.as_ref().map(|c| (c.actor.current().to_owned(), c.actor.finished()))
     }
 
     /// Script props on the cutscene camera: screen space, no zoom.
@@ -841,7 +852,14 @@ impl World {
         for s in &self.order {
             match s {
                 Slot::Prop(i) if self.prop_cam(*i) != 0 => {}
-                Slot::Prop(i) => self.draw_actor(gfx, &self.props[*i]),
+                Slot::Prop(i) => match (&self.props[*i].ghost, &self.props[*i]) {
+                    (Some(g), p) => {
+                        if let (true, Some(c)) = (p.visible, self.chars.get(g.owner).and_then(|c| c.as_ref())) {
+                            c.actor.draw_ghost(gfx, &self.camera, &g.pose, p.alpha, p.scale);
+                        }
+                    }
+                    (None, p) => self.draw_actor(gfx, p),
+                },
                 Slot::Char(i) => {
                     if let Some(c) = &self.chars[*i] {
                         self.draw_actor(gfx, &c.actor)
@@ -858,5 +876,15 @@ impl World {
                 }
             }
         }
+    }
+}
+
+/// A song event's `target`: the character slot it names, or `None` for a prop.
+pub fn char_slot(target: &str) -> Option<usize> {
+    match target {
+        "boyfriend" | "bf" | "player" => Some(0),
+        "dad" | "opponent" => Some(1),
+        "girlfriend" | "gf" => Some(2),
+        _ => None,
     }
 }

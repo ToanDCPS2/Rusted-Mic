@@ -132,6 +132,56 @@ fn obj(fields: Vec<(&str, Value)>) -> Value {
     Value::object(fields)
 }
 
+/// haxe.io.Path's parts: (dir, file, ext, backslash).
+pub fn path_parts(s: &str) -> (Option<String>, String, Option<String>, bool) {
+    let cut = s.rfind(['/', '\\']);
+    let backslash = cut.is_some_and(|i| s.as_bytes()[i] == b'\\');
+    let (dir, rest) = match cut {
+        Some(i) => (Some(s[..i].to_owned()), &s[i + 1..]),
+        None => (None, s),
+    };
+    match rest.rfind('.') {
+        Some(i) => (dir, rest[..i].to_owned(), Some(rest[i + 1..].to_owned()), backslash),
+        None => (dir, rest.to_owned(), None, backslash),
+    }
+}
+
+fn join_parts(dir: Option<String>, file: String, ext: Option<String>, backslash: bool) -> String {
+    let mut out = String::new();
+    if let Some(d) = dir {
+        out.push_str(&d);
+        out.push(if backslash { '\\' } else { '/' });
+    }
+    out.push_str(&file);
+    if let Some(e) = ext {
+        out.push('.');
+        out.push_str(&e);
+    }
+    out
+}
+
+/// `new Path(s)`: `dir`, `file`, `ext`, `backslash` and `toString()`.
+pub fn new_path(s: &str) -> Value {
+    let (dir, file, ext, backslash) = path_parts(s);
+    let o = Value::object(vec![
+        ("dir", dir.map_or(Value::Null, Value::from)),
+        ("file", Value::from(file)),
+        ("ext", ext.map_or(Value::Null, Value::from)),
+        ("backslash", Value::Bool(backslash)),
+    ]);
+    if let Value::Object(m) = &o {
+        m.borrow_mut().push((
+            Rc::from("toString"),
+            native(|_, _, this, _| {
+                let Some(v) = this else { return Ok(Value::from(String::new())) };
+                let field = |k: &str| v.field(k).filter(|x| !x.is_null()).map(|x| x.to_string());
+                Ok(Value::from(join_parts(field("dir"), field("file").unwrap_or_default(), field("ext"), v.field("backslash").is_some_and(|b| b.truthy()))))
+            }),
+        ));
+    }
+    o
+}
+
 /// Global names every script can use.
 pub fn globals() -> HashMap<&'static str, Value> {
     let mut g = HashMap::new();
@@ -199,8 +249,65 @@ pub fn globals() -> HashMap<&'static str, Value> {
         ("lpad", native(|_, _, _, a| Ok(Value::from(pad(&arg(&a, 0).to_string(), &arg(&a, 1).to_string(), arg(&a, 2).i(), true))))),
         ("rpad", native(|_, _, _, a| Ok(Value::from(pad(&arg(&a, 0).to_string(), &arg(&a, 1).to_string(), arg(&a, 2).i(), false))))),
         ("hex", native(|_, _, _, a| Ok(Value::from(format!("{:0w$X}", arg(&a, 0).i() as u32, w = arg(&a, 1).i().max(0) as usize))))),
+        // funkin.util.tools.StringTools.
+        ("stripPrefix", native(|i, h, _, a| str_method(i, h, &arg(&a, 0), "stripPrefix", a[1..].to_vec()))),
+        ("stripSuffix", native(|i, h, _, a| str_method(i, h, &arg(&a, 0), "stripSuffix", a[1..].to_vec()))),
+        ("toTitleCase", native(|i, h, _, a| str_method(i, h, &arg(&a, 0), "toTitleCase", vec![]))),
+        ("toLowerKebabCase", native(|i, h, _, a| str_method(i, h, &arg(&a, 0), "toLowerKebabCase", vec![]))),
+        ("toUpperKebabCase", native(|i, h, _, a| str_method(i, h, &arg(&a, 0), "toUpperKebabCase", vec![]))),
+        ("sanitize", native(|i, h, _, a| str_method(i, h, &arg(&a, 0), "sanitize", vec![]))),
+        ("isBlank", native(|_, _, _, a| Ok(Value::Bool(arg(&a, 0).is_null() || arg(&a, 0).to_string().trim().is_empty())))),
     ]);
     g.insert("StringTools", string_tools);
+    // thx.Iterators: iterators here are arrays already (a copy, as toArray makes).
+    g.insert("Iterators", obj(vec![("toArray", native(|_, _, _, a| Ok(match to_array(&arg(&a, 0)) {
+        Value::Array(v) => Value::array(v.borrow().clone()),
+        v => v,
+    })))]));
+    let path_str = |a: &[Value], i: usize| if arg(a, i).is_null() { String::new() } else { arg(a, i).to_string() };
+    g.insert(
+        "Path",
+        obj(vec![
+            ("directory", native(move |_, _, _, a| Ok(Value::from(path_parts(&path_str(&a, 0)).0.unwrap_or_default())))),
+            ("withoutDirectory", native(move |_, _, _, a| {
+                let s = path_str(&a, 0);
+                Ok(Value::from(s.rsplit(['/', '\\']).next().unwrap_or("").to_owned()))
+            })),
+            ("withoutExtension", native(move |_, _, _, a| {
+                let (dir, file, _, bs) = path_parts(&path_str(&a, 0));
+                Ok(Value::from(join_parts(dir, file, None, bs)))
+            })),
+            ("extension", native(move |_, _, _, a| Ok(Value::from(path_parts(&path_str(&a, 0)).2.unwrap_or_default())))),
+            ("withExtension", native(move |_, _, _, a| {
+                let (dir, file, _, bs) = path_parts(&path_str(&a, 0));
+                Ok(Value::from(join_parts(dir, file, Some(path_str(&a, 1)), bs)))
+            })),
+            ("join", native(|_, _, _, a| {
+                let parts: Vec<String> = match arg(&a, 0) {
+                    Value::Array(v) => v.borrow().iter().map(|p| p.to_string()).filter(|p| !p.is_empty()).collect(),
+                    _ => vec![],
+                };
+                let mut out = String::new();
+                for p in parts {
+                    if !out.is_empty() && !out.ends_with('/') && !out.ends_with('\\') {
+                        out.push('/');
+                    }
+                    out.push_str(&p);
+                }
+                Ok(Value::from(out))
+            })),
+            ("normalize", native(move |_, _, _, a| Ok(Value::from(path_str(&a, 0).replace('\\', "/"))))),
+            ("addTrailingSlash", native(move |_, _, _, a| {
+                let s = path_str(&a, 0);
+                Ok(Value::from(if s.is_empty() || s.ends_with('/') || s.ends_with('\\') { s } else { s + "/" }))
+            })),
+            ("removeTrailingSlashes", native(move |_, _, _, a| Ok(Value::from(path_str(&a, 0).trim_end_matches(['/', '\\']).to_owned())))),
+            ("isAbsolute", native(move |_, _, _, a| {
+                let s = path_str(&a, 0);
+                Ok(Value::Bool(s.starts_with('/') || s.starts_with('\\') || s.as_bytes().get(1) == Some(&b':')))
+            })),
+        ]),
+    );
     g.insert(
         "Reflect",
         obj(vec![
@@ -293,6 +400,15 @@ pub fn compare(a: &Value, b: &Value) -> i32 {
 pub fn field(v: &Value, name: &str) -> Option<Value> {
     match (v, name) {
         (Value::Str(s), "length") => Some(Value::Int(s.chars().count() as i64)),
+        // `Paths.getSparrowAtlas(key)` is the atlas key; its `frames` stand for
+        // the whole atlas (`frame.copyTo()` into an `FlxFramesCollection`).
+        (Value::Str(s), "frames") => {
+            let f = Value::object(vec![("__atlas", Value::Str(s.clone()))]);
+            if let Value::Object(o) = &f {
+                o.borrow_mut().push((Rc::from("copyTo"), native(|_, _, this, _| Ok(this.cloned().unwrap_or(Value::Null)))));
+            }
+            Some(Value::array(vec![f]))
+        }
         (Value::Array(a), "length") => Some(Value::Int(a.borrow().len() as i64)),
         _ => None,
     }
@@ -384,6 +500,23 @@ fn str_method(_i: &mut Interp, _h: &mut dyn Host, v: &Value, name: &str, args: V
         "replace" => Value::from(s.replace(&*a0.to_string(), &a1.to_string())),
         "trim" => Value::from(s.trim().to_owned()),
         "isSpace" => Value::Bool(chars.get(a0.i() as usize).is_some_and(|c| c.is_whitespace())),
+        // `using funkin.util.tools.StringTools`.
+        "stripPrefix" => Value::from(s.strip_prefix(&*a0.to_string()).unwrap_or(&s).to_owned()),
+        "stripSuffix" => Value::from(s.strip_suffix(&*a0.to_string()).unwrap_or(&s).to_owned()),
+        "toTitleCase" => Value::from(
+            s.split(' ')
+                .map(|w| {
+                    let mut c = w.chars();
+                    c.next().map(|f| f.to_uppercase().chain(c.flat_map(|x| x.to_lowercase())).collect::<String>()).unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        // `replace(' ', '-')` on Haxe replaces every space.
+        "toLowerKebabCase" => Value::from(s.to_lowercase().replace(' ', "-")),
+        "toUpperKebabCase" => Value::from(s.to_uppercase().replace(' ', "-")),
+        "sanitize" => Value::from(s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>()),
+        "isBlank" => Value::Bool(s.trim().is_empty()),
         _ => return Err(format!("String has no method {name}")),
     })
 }

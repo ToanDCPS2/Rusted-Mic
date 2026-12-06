@@ -19,20 +19,27 @@ mod app;
 mod assets;
 mod hud_scan;
 mod audio;
+mod chart_editor;
 mod game_over;
 mod gfx;
 mod health_icon;
 mod logo;
+mod marquee;
 mod menus;
 mod notestyle;
 #[cfg(feature = "importer")]
 mod setup_screen;
+mod launcher;
+
+/// The Funkin' release this port is based on.
+pub const BASED_ON: &str = "0.8.6";
 mod discord;
 mod overlay;
 mod pad;
 mod pause;
 mod results;
 mod play;
+mod psych;
 mod save;
 mod scripting;
 mod shaders;
@@ -141,6 +148,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 playlist: vec![],
                 is_story: args.iter().any(|a| a == "--story"),
                 level_id: None,
+                instrumental: None,
             };
             app::run(
                 Some(asset_root(args)?),
@@ -322,6 +330,7 @@ fn simulate(
         }
         session.update(t, &mut events);
         for e in events.drain(..) {
+            session.resolve(&e);
             match e {
                 PlayEvent::NoteHit {
                     judgement: Some(_), ..

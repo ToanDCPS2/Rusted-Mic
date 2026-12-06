@@ -29,6 +29,21 @@ pub enum PauseAction {
     /// Cutscene mode: `VideoCutscene.finishVideo()` / `restartVideo()`.
     SkipCutscene,
     RestartCutscene,
+    /// Conversation mode: `skipConversation()` / `resetConversation()`.
+    SkipDialogue,
+    RestartDialogue,
+}
+
+/// What was going on when the game paused (`PauseMode`).
+#[derive(Clone, Copy, PartialEq)]
+pub enum PauseKind {
+    Standard,
+    /// A `VideoCutscene` was playing.
+    Cutscene,
+    /// A dialogue `Conversation` was up.
+    Conversation,
+    /// A chart editor playtest (`PauseMode.Charting`).
+    Charting,
 }
 
 #[derive(PartialEq)]
@@ -37,6 +52,10 @@ enum Mode {
     Difficulty,
     /// Paused during a video cutscene (`PauseMode.Cutscene`).
     Cutscene,
+    /// Paused during a dialogue (`PauseMode.Conversation`).
+    Conversation,
+    /// Paused in a chart editor playtest (`PauseMode.Charting`).
+    Charting,
 }
 
 /// One entry's position: tweened towards its slot in the list.
@@ -89,19 +108,24 @@ impl PauseMenu {
         artist: &str,
         charter: Option<&str>,
         difficulty: &str,
-        variation: &str,
         difficulties: Vec<String>,
         deaths: u32,
         practice: bool,
         offset: i32,
-        cutscene: bool,
+        kind: PauseKind,
+        music_suffix: Option<String>,
     ) -> Self {
-        // `breakfast$musicSuffix`: the Pico mix for Pico's variation.
-        let suffix = if variation == "pico" { "-pico" } else { "" };
-        let music = Pcm::load_ogg(&assets.music_path(&format!("breakfast{suffix}")))
-            .or_else(|_| Pcm::load_ogg(&assets.music_path("breakfast")))
-            .map(Track::new)
-            .ok();
+        let cutscene = kind == PauseKind::Cutscene;
+        // `breakfast$musicSuffix`: a character script sets the suffix (Pico's
+        // `-pico`, the pixel characters' `-pixel`); none plays if it's missing.
+        let suffix = music_suffix.unwrap_or_default();
+        let music = match Pcm::load_ogg(&assets.music_path(&format!("breakfast{suffix}"))) {
+            Ok(p) => Some(Track::new(p)),
+            Err(e) => {
+                log::warn!("Could not play pause music: breakfast{suffix}: {e}");
+                None
+            }
+        };
         // No pause music over a cutscene (its own sound is just held).
         let music = if cutscene { None } else { music };
         if let Some(m) = &music {
@@ -111,7 +135,12 @@ impl PauseMenu {
             audio.set_overlay(Some((m.clone(), start)));
         }
         let mut p = Self {
-            mode: if cutscene { Mode::Cutscene } else { Mode::Standard },
+            mode: match kind {
+                PauseKind::Standard => Mode::Standard,
+                PauseKind::Cutscene => Mode::Cutscene,
+                PauseKind::Conversation => Mode::Conversation,
+                PauseKind::Charting => Mode::Charting,
+            },
             entries: Vec::new(),
             sel: 0,
             time: 0.0,
@@ -148,6 +177,9 @@ impl PauseMenu {
                 e
             }
             Mode::Cutscene => vec!["Resume".to_owned(), "Skip Cutscene".to_owned(), "Restart Cutscene".to_owned(), "Exit to Menu".to_owned()],
+            Mode::Conversation => vec!["Resume".to_owned(), "Skip Dialogue".to_owned(), "Restart Dialogue".to_owned(), "Exit to Menu".to_owned()],
+            // `PAUSE_MENU_ENTRIES_CHARTING`.
+            Mode::Charting => vec!["Resume".to_owned(), "Restart Song".to_owned(), "Return to Chart Editor".to_owned()],
             Mode::Difficulty => {
                 let mut e: Vec<String> = self.difficulties.iter().map(|d| title_case(d)).collect();
                 e.push("Back".to_owned());
@@ -223,6 +255,14 @@ impl PauseMenu {
                     (Mode::Cutscene, "Skip Cutscene") => return PauseAction::SkipCutscene,
                     (Mode::Cutscene, "Restart Cutscene") => return PauseAction::RestartCutscene,
                     (Mode::Cutscene, _) => return PauseAction::Exit,
+                    (Mode::Conversation, "Resume") => return PauseAction::Resume,
+                    (Mode::Conversation, "Skip Dialogue") => return PauseAction::SkipDialogue,
+                    (Mode::Conversation, "Restart Dialogue") => return PauseAction::RestartDialogue,
+                    (Mode::Conversation, _) => return PauseAction::Exit,
+                    (Mode::Charting, "Resume") => return PauseAction::Resume,
+                    (Mode::Charting, "Restart Song") => return PauseAction::Restart,
+                    // Leaving a playtest goes back to the editor.
+                    (Mode::Charting, _) => return PauseAction::Exit,
                     (Mode::Difficulty, "Back") => {
                         self.mode = Mode::Standard;
                         self.regenerate();
@@ -317,7 +357,15 @@ impl PauseMenu {
             (self.song.clone(), 1.0, true),
             (artist, artist_alpha, true),
             (format!("Difficulty: {}", self.difficulty), 1.0, true),
-            (format!("{} Blue Balls", self.deaths), 1.0, true),
+            (
+                match self.mode {
+                    Mode::Cutscene => "Video Paused".to_owned(),
+                    Mode::Conversation => "Dialogue Paused".to_owned(),
+                    _ => format!("{} Blue Balls", self.deaths),
+                },
+                1.0,
+                true,
+            ),
             ("PRACTICE MODE".to_owned(), 1.0, self.practice),
         ];
         let intro = |i: usize| {

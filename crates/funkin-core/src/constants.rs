@@ -10,6 +10,7 @@
 pub const DEFAULT_DIFFICULTY: &str = "normal";
 pub const DEFAULT_DIFFICULTY_LIST: [&str; 3] = ["easy", "normal", "hard"];
 pub const DEFAULT_DIFFICULTY_LIST_ERECT: [&str; 2] = ["erect", "nightmare"];
+pub const DEFAULT_DIFFICULTY_LIST_FULL: [&str; 5] = ["easy", "normal", "hard", "erect", "nightmare"];
 pub const DEFAULT_CHARACTER: &str = "bf";
 pub const DEFAULT_STAGE: &str = "mainStage";
 pub const DEFAULT_SONG: &str = "tutorial";
@@ -89,5 +90,8 @@ pub const RANK_GOOD_THRESHOLD: f64 = 0.60;
 // Strumlines
 // ---------------------------------------------------------------------------
 
-/// Number of lanes per strumline.
+/// Number of lanes per strumline (`Strumline.KEY_COUNT`'s default; scripts
+/// such as multikey mods change it per song).
 pub const KEY_COUNT: usize = 4;
+/// The most lanes a strumline can have.
+pub const MAX_KEY_COUNT: usize = 18;

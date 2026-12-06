@@ -22,12 +22,14 @@ pub enum Class {
     Sserafim,
     GaussianBlur,
     OverlayBlend,
+    /// `TextureSwap`: the sprite's texture faded into another image.
+    TextureSwap,
     /// `WiggleEffectRuntime(speed, freq, amplitude, effectType)`.
     Wiggle,
 }
 
 /// Engine shader classes a script can make, with the class.
-pub const CLASSES: [(&str, Class); 10] = [
+pub const CLASSES: [(&str, Class); 11] = [
     ("FlxRuntimeShader", Class::Runtime),
     ("FlxShader", Class::Runtime),
     ("RuntimePostEffectShader", Class::PostEffect),
@@ -37,6 +39,7 @@ pub const CLASSES: [(&str, Class); 10] = [
     ("SserafimShader", Class::Sserafim),
     ("GaussianBlurShader", Class::GaussianBlur),
     ("OverlayBlend", Class::OverlayBlend),
+    ("TextureSwap", Class::TextureSwap),
     ("WiggleEffectRuntime", Class::Wiggle),
 ];
 
@@ -111,6 +114,7 @@ impl ShaderInst {
             Class::DropShadow => Some(builtin_shaders::DROP_SHADOW_SHADER.to_owned()),
             Class::Sserafim => Some(builtin_shaders::SSERAFIM_SHADER.to_owned()),
             Class::OverlayBlend => Some(builtin_shaders::OVERLAY_BLEND_SHADER.to_owned()),
+            Class::TextureSwap => Some(builtin_shaders::TEXTURE_SWAP_SHADER.to_owned()),
         };
         let post = matches!(class, Class::PostEffect | Class::Rain);
         let mut s = Self { id, class, src, post, params: ShaderParams::default(), props: HashMap::new(), pending: Vec::new(), program: None, auto_frame: false };
@@ -129,6 +133,7 @@ impl ShaderInst {
             Class::GaussianBlur => &[("amount", 1.0)],
             Class::Wiggle => &[("waveSpeed", 0.0), ("waveFrequency", 0.0), ("waveAmplitude", 0.0), ("effectType", 0.0), ("time", 0.0)],
             Class::OverlayBlend => &[("funnyX", 0.0), ("funnyY", 0.0)],
+            Class::TextureSwap => &[("amount", 1.0)],
             Class::Runtime | Class::PostEffect => &[],
         };
         for &(k, v) in defaults {
@@ -283,6 +288,10 @@ impl ShaderInst {
             }
             (Rain, "numLightsSwag") => {
                 self.set("numLights", vec![v.trunc()]);
+                true
+            }
+            (TextureSwap, "amount") => {
+                self.set("fadeAmount", vec![v]);
                 true
             }
             (OverlayBlend, "funnyX") => {

@@ -13,8 +13,14 @@
 //! details panel; later mods override earlier ones). Both are kept in
 //! `mods.json` next to `settings.json`. Leaving the menu with a different set
 //! of mods (or order) restarts the game, so everything loads with it.
+//!
+//! A Psych Engine mod can be converted (C, or the button in its details):
+//! the converter runs on another thread behind a progress bar, writes a new
+//! V-Slice mod next to it, then asks whether to delete the original.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use serde::Deserialize;
 use winit::keyboard::KeyCode;
@@ -25,9 +31,13 @@ use crate::gfx::ttf::TtfFont;
 use crate::gfx::{Color, Gfx, MaskOp, TexId, VIEW_H, VIEW_W};
 
 use super::{Fonts, MenuAction};
+use crate::psych::{Outcome, Progress};
 
-/// The `mods` folder next to the executable.
+/// The `mods` folder next to the executable (`RUSTED_MIC_MODS_DIR` elsewhere).
 pub fn mods_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("RUSTED_MIC_MODS_DIR") {
+        return PathBuf::from(d);
+    }
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_owned))
@@ -105,6 +115,28 @@ pub fn enabled_mod_dirs() -> Vec<PathBuf> {
     let folder = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     dirs.sort_by_key(|p| (order_pos(&list.order, &folder(p)), folder(p).to_lowercase()));
     dirs
+}
+
+/// Every mod folder in the menu's order (V-Slice mods first, in load order).
+pub fn list_in_order() -> Vec<ModInfo> {
+    let mut mods = scan(&mods_dir());
+    sort_for_menu(&mut mods, &read_mod_list().order);
+    mods
+}
+
+/// Switch a mod folder on or off (saved to `mods.json`).
+pub fn set_enabled(folder: &str, on: bool) {
+    let mut d = disabled_mods();
+    d.retain(|x| !x.eq_ignore_ascii_case(folder));
+    if !on {
+        d.insert(folder.to_owned());
+    }
+    save_disabled(&d);
+}
+
+/// Save the V-Slice load order (folder names, first loads first).
+pub fn set_load_order(order: Vec<String>) {
+    save_order(order);
 }
 
 /// The menu's order: V-Slice mods in load order, then the rest by title.
@@ -236,6 +268,10 @@ pub fn read_mod(dir: &Path) -> ModInfo {
             Err(e) => log::warn!("{}: pack.json: {e}", dir.display()),
         }
         m.icon_path = Some(dir.join("pack.png")).filter(|p| p.is_file());
+    } else if crate::psych::is_psych_mod(dir) {
+        // Psych mods without a pack.json.
+        m.kind = ModKind::Psych;
+        m.icon_path = Some(dir.join("pack.png")).filter(|p| p.is_file());
     }
     m
 }
@@ -258,11 +294,26 @@ const ICON: f32 = 144.0;
 const PANEL_X: f32 = 676.0;
 const ACCENT: Color = [0.55, 0.36, 1.0, 1.0];
 
-struct Icon {
-    tex: TexId,
+/// A conversion running on another thread.
+struct Job {
+    progress: Arc<Progress>,
+    handle: Option<JoinHandle<Result<Outcome, String>>>,
+    title: String,
+    src: PathBuf,
+}
+
+/// A question or message over the menu, after a conversion.
+enum Prompt {
+    /// Delete the Psych original? (`yes` is the highlighted answer.)
+    Delete { outcome: Outcome, src: PathBuf, title: String, yes: bool },
+    Message(String),
+}
+
+pub(crate) struct Icon {
+    pub(crate) tex: TexId,
     /// Source rectangle of frame 0, and how many frames follow it.
-    frame: [f32; 4],
-    frames: u32,
+    pub(crate) frame: [f32; 4],
+    pub(crate) frames: u32,
 }
 
 pub struct ModMenu {
@@ -287,6 +338,13 @@ pub struct ModMenu {
     /// The mods that were loaded when the menu opened (a different set on
     /// leaving restarts the game).
     pub loaded: Vec<PathBuf>,
+    assets_root: PathBuf,
+    job: Option<Job>,
+    prompt: Option<Prompt>,
+    /// Rescan the folder (with this mod selected) on the next update.
+    reload_to: Option<String>,
+    /// "Launcher at startup" (`Settings.show_launcher`; the app saves a change).
+    pub launcher: bool,
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -298,20 +356,7 @@ impl ModMenu {
         let dir = mods_dir();
         let mut mods = scan(&dir);
         sort_for_menu(&mut mods, &read_mod_list().order);
-        let tex_mark = gfx.texture_mark();
-        let icons = mods
-            .iter()
-            .map(|m| {
-                let path = m.icon_path.as_ref()?;
-                let tex = gfx.load_texture(path).map_err(|e| log::warn!("mod icon: {e}")).ok()?;
-                let (w, h) = gfx.texture_size(tex);
-                // Psych: a strip of square frames.
-                let n = if m.kind == ModKind::Psych && h > 0.0 && w > h && (w % h).abs() < 0.5 { (w / h).round() as u32 } else { 1 };
-                let fw = if n > 1 { h } else { w };
-                Some(Icon { tex, frame: [0.0, 0.0, fw, h], frames: n })
-            })
-            .collect();
-        gfx.end_scope();
+        let (icons, tex_mark) = load_icons(gfx, &mods);
         let sfx = |p: &str| assets.sound(&format!("default:{p}"));
         Self {
             dir,
@@ -330,6 +375,103 @@ impl ModMenu {
             disabled: disabled_mods(),
             changed: false,
             loaded: funkin_core::vfs::mods(),
+            assets_root: assets.root.clone(),
+            job: None,
+            prompt: None,
+            reload_to: None,
+            launcher: true,
+        }
+    }
+
+    /// The header's "Launcher at startup" switch.
+    fn launcher_rect(&self) -> [f32; 4] {
+        [PAD + 196.0, 34.0, 290.0, 34.0]
+    }
+
+    fn toggle_launcher(&mut self, audio: &Audio) {
+        self.launcher = !self.launcher;
+        self.play(audio, &self.confirm_sfx.clone(), 0.7);
+    }
+
+    /// Rescan the mods folder after a conversion, selecting `folder`.
+    pub fn reload(&mut self, gfx: &mut Gfx) {
+        let folder = self.reload_to.take();
+        gfx.release_textures(self.tex_mark);
+        self.mods = scan(&self.dir);
+        sort_for_menu(&mut self.mods, &read_mod_list().order);
+        (self.icons, self.tex_mark) = load_icons(gfx, &self.mods);
+        self.selected = folder.and_then(|f| self.mods.iter().position(|m| m.folder == f)).unwrap_or(0).min(self.mods.len().saturating_sub(1));
+        self.open = (!self.mods.is_empty()).then_some(self.selected);
+        self.hover = None;
+        // A new (enabled) mod: leaving restarts with it loaded.
+        self.changed = true;
+    }
+
+    /// Start converting a Psych mod.
+    fn start_convert(&mut self, i: usize, audio: &Audio) {
+        let Some(m) = self.mods.get(i).filter(|m| m.kind == ModKind::Psych) else {
+            self.play(audio, &self.cancel_sfx.clone(), 0.6);
+            return;
+        };
+        let src = self.dir.join(&m.folder);
+        let progress = Arc::new(Progress::default());
+        let (p, from, base) = (progress.clone(), src.clone(), self.assets_root.clone());
+        let handle = std::thread::Builder::new().name("psych-convert".into()).spawn(move || crate::psych::convert_mod(&from, &base, &p));
+        match handle {
+            Ok(h) => {
+                log::info!("converting Psych mod {}", src.display());
+                self.job = Some(Job { progress, handle: Some(h), title: m.title.clone(), src });
+                self.play(audio, &self.confirm_sfx.clone(), 0.7);
+            }
+            Err(e) => self.prompt = Some(Prompt::Message(format!("Couldn't start the conversion: {e}"))),
+        }
+    }
+
+    /// The prompt's buttons (one for a message).
+    fn prompt_buttons(&self) -> Vec<[f32; 4]> {
+        let (w, h) = (300.0, 44.0);
+        let y = VIEW_H / 2.0 + 70.0;
+        match &self.prompt {
+            Some(Prompt::Delete { .. }) => vec![[VIEW_W / 2.0 - w - 12.0, y, w, h], [VIEW_W / 2.0 + 12.0, y, w, h]],
+            Some(Prompt::Message(_)) => vec![[VIEW_W / 2.0 - 100.0, y, 200.0, h]],
+            None => vec![],
+        }
+    }
+
+    /// Answer the prompt: `yes` deletes the original (for the delete question).
+    fn answer(&mut self, yes: bool, audio: &Audio) {
+        match self.prompt.take() {
+            Some(Prompt::Delete { outcome, src, title, .. }) => {
+                if yes {
+                    match std::fs::remove_dir_all(&src) {
+                        Ok(()) => log::info!("deleted Psych mod {}", src.display()),
+                        Err(e) => self.prompt = Some(Prompt::Message(format!("Couldn't delete \"{title}\": {e}"))),
+                    }
+                }
+                self.reload_to = outcome.dir.file_name().map(|f| f.to_string_lossy().into_owned());
+                self.play(audio, &self.confirm_sfx.clone(), 0.7);
+            }
+            Some(Prompt::Message(_)) => self.play(audio, &self.confirm_sfx.clone(), 0.7),
+            None => {}
+        }
+    }
+
+    fn prompt_key(&mut self, code: KeyCode, menu: Option<KeyCode>, audio: &Audio) {
+        let is_delete = matches!(self.prompt, Some(Prompt::Delete { .. }));
+        match (code, menu) {
+            (KeyCode::KeyY, _) if is_delete => self.answer(true, audio),
+            (KeyCode::KeyN, _) | (_, Some(KeyCode::Escape)) => self.answer(false, audio),
+            (_, Some(KeyCode::ArrowLeft | KeyCode::ArrowRight)) => {
+                if let Some(Prompt::Delete { yes, .. }) = &mut self.prompt {
+                    *yes = !*yes;
+                    self.play(audio, &self.scroll_sfx.clone(), 0.4);
+                }
+            }
+            (_, Some(KeyCode::Enter)) | (KeyCode::Space, _) => {
+                let yes = matches!(self.prompt, Some(Prompt::Delete { yes: true, .. }));
+                self.answer(yes, audio);
+            }
+            _ => {}
         }
     }
 
@@ -446,14 +588,27 @@ impl ModMenu {
     }
 
     pub fn key(&mut self, code: KeyCode, menu: Option<KeyCode>, audio: &Audio) -> MenuAction {
-        if self.closing.is_some() {
+        // Locked while converting.
+        if self.closing.is_some() || self.job.is_some() || self.reload_to.is_some() {
+            return MenuAction::None;
+        }
+        if self.prompt.is_some() {
+            self.prompt_key(code, menu, audio);
             return MenuAction::None;
         }
         if code == KeyCode::Tab {
             self.close(audio);
             return MenuAction::None;
         }
+        if code == KeyCode::KeyL {
+            self.toggle_launcher(audio);
+            return MenuAction::None;
+        }
         let n = self.mods.len();
+        if code == KeyCode::KeyC && n > 0 && self.mods[self.selected].kind == ModKind::Psych {
+            self.start_convert(self.selected, audio);
+            return MenuAction::None;
+        }
         if code == KeyCode::Space && n > 0 {
             self.toggle(self.selected, audio);
             return MenuAction::None;
@@ -495,13 +650,32 @@ impl ModMenu {
     }
 
     pub fn click(&mut self, x: f32, y: f32, audio: &Audio) {
-        if self.closing.is_some() {
+        if self.closing.is_some() || self.job.is_some() || self.reload_to.is_some() {
             return;
+        }
+        if self.prompt.is_some() {
+            let inside = |[rx, ry, rw, rh]: [f32; 4]| x >= rx && x <= rx + rw && y >= ry && y <= ry + rh;
+            let buttons = self.prompt_buttons();
+            if let Some(k) = buttons.iter().position(|r| inside(*r)) {
+                self.answer(buttons.len() == 2 && k == 0, audio);
+            }
+            return;
+        }
+        {
+            let [rx, ry, rw, rh] = self.launcher_rect();
+            if x >= rx && x <= rx + rw && y >= ry && y <= ry + rh {
+                self.toggle_launcher(audio);
+                return;
+            }
         }
         if let Some(i) = self.open {
             let [rx, ry, rw, rh] = self.switch_rect();
             if x >= rx && x <= rx + rw && y >= ry && y <= ry + rh {
-                self.toggle(i, audio);
+                if self.mods[i].kind == ModKind::Psych {
+                    self.start_convert(i, audio);
+                } else {
+                    self.toggle(i, audio);
+                }
                 return;
             }
             if self.mods[i].kind == ModKind::VSlice {
@@ -523,6 +697,26 @@ impl ModMenu {
 
     pub fn update(&mut self, dt: f32) -> MenuAction {
         self.time += dt;
+        if self.reload_to.is_some() && self.prompt.is_none() {
+            return MenuAction::ReloadMods;
+        }
+        if let Some(job) = &mut self.job {
+            if job.handle.as_ref().is_some_and(|h| h.is_finished()) {
+                let result = job.handle.take().map(|h| h.join().unwrap_or_else(|_| Err("the converter crashed".into())));
+                let job = self.job.take().unwrap();
+                match result {
+                    Some(Ok(outcome)) => {
+                        log::info!("converted {} into {}", job.src.display(), outcome.dir.display());
+                        self.prompt = Some(Prompt::Delete { outcome, src: job.src, title: job.title, yes: false });
+                    }
+                    Some(Err(e)) => {
+                        log::warn!("converting {}: {e}", job.src.display());
+                        self.prompt = Some(Prompt::Message(format!("Couldn't convert \"{}\": {e}", job.title)));
+                    }
+                    None => {}
+                }
+            }
+        }
         if let Some(at) = self.closing {
             if self.time - at >= 0.2 {
                 return MenuAction::CloseMods;
@@ -587,6 +781,15 @@ impl ModMenu {
         };
         let w = font.width(gfx, &count, 22.0);
         font.draw(gfx, &count, VIEW_W - PAD - w, 40.0, 22.0, dim);
+        // "Launcher at startup" switch.
+        let [lx, ly, lw, lh] = self.launcher_rect();
+        gfx.rect(lx, ly, lw, lh, [0.0, 0.0, 0.0, 0.45 * a]);
+        frame(gfx, lx, ly, lw, lh, 2.0, [1.0, 1.0, 1.0, 0.25 * a]);
+        let (label, c) = if self.launcher { ("ON", [0.2, 0.75, 0.35, a]) } else { ("OFF", [0.35, 0.35, 0.4, a]) };
+        font.draw(gfx, "Launcher at startup", lx + 10.0, ly + 8.0, 17.0, white);
+        let bw = font.width(gfx, label, 15.0) + 14.0;
+        gfx.rect(lx + lw - bw - 6.0, ly + 6.0, bw, lh - 12.0, c);
+        font.draw(gfx, label, lx + lw - bw + 1.0, ly + 9.0, 15.0, white);
         let dir = self.dir.display().to_string();
         let w = font.width(gfx, &dir, 16.0).min(VIEW_W - 2.0 * PAD);
         font.draw(gfx, &dir, VIEW_W - PAD - w, 70.0, 16.0, [0.5, 0.5, 0.58, a]);
@@ -621,6 +824,12 @@ impl ModMenu {
             gfx.rect(ix, cy, ICON, ICON, [0.0, 0.0, 0.0, 0.35 * a]);
             let on = self.enabled(i);
             self.draw_icon(gfx, font, i, ix, cy, ICON, if on { a } else { 0.35 * a });
+            if m.kind == ModKind::Psych {
+                let label = "PSYCH";
+                let bw = font.width(gfx, label, 14.0) + 12.0;
+                gfx.rect(ix + ICON - bw - 4.0, cy + 4.0, bw, 20.0, [0.78, 0.42, 0.12, a]);
+                font.draw(gfx, label, ix + ICON - bw + 2.0, cy + 6.0, 14.0, white);
+            }
             if m.kind == ModKind::VSlice {
                 // Its place in the load order.
                 let num = format!("#{}", i + 1);
@@ -648,13 +857,88 @@ impl ModMenu {
             self.draw_details(gfx, font, i, a);
         }
 
-        let hint = if self.open.is_some() { "Arrows / click: pick    Space: on/off    [ ]: load order    Esc: hide details    Tab: back" } else { "Arrows: move    Enter / click: details    Space: on/off    [ ]: load order    Esc / Tab: back" };
+        let psych = self.mods.get(self.selected).is_some_and(|m| m.kind == ModKind::Psych);
+        let hint = match (self.open.is_some(), psych) {
+            (true, true) => "Arrows / click: pick    C: convert to V-Slice    Esc: hide details    Tab: back",
+            (true, false) => "Arrows / click: pick    Space: on/off    [ ]: load order    L: launcher    Esc: hide details    Tab: back",
+            (false, true) => "Arrows: move    Enter / click: details    C: convert to V-Slice    Esc / Tab: back",
+            (false, false) => "Arrows: move    Enter / click: details    Space: on/off    [ ]: load order    L: launcher    Esc / Tab: back",
+        };
         let w = font.width(gfx, hint, 18.0);
         font.draw(gfx, hint, (VIEW_W - w) / 2.0, VIEW_H - 36.0, 18.0, [0.6, 0.6, 0.68, a]);
         if self.needs_restart() {
             let msg = "The game restarts when you leave this menu, to load the new mod set.";
             let w = font.width(gfx, msg, 18.0);
             font.draw(gfx, msg, (VIEW_W - w) / 2.0, 92.0, 18.0, [1.0, 0.82, 0.35, a]);
+        }
+        self.draw_job(gfx, font, a);
+    }
+
+    /// The progress bar while converting, and the prompt after.
+    fn draw_job(&self, gfx: &mut Gfx, font: &TtfFont, a: f32) {
+        if self.job.is_none() && self.prompt.is_none() {
+            return;
+        }
+        let white = [1.0, 1.0, 1.0, a];
+        let dim = [0.72, 0.72, 0.8, a];
+        gfx.rect(0.0, 0.0, VIEW_W, VIEW_H, [0.0, 0.0, 0.0, 0.6 * a]);
+        let (pw, ph) = (760.0, 260.0);
+        let (px, py) = ((VIEW_W - pw) / 2.0, (VIEW_H - ph) / 2.0 - 20.0);
+        gfx.rect(px, py, pw, ph, [0.09, 0.08, 0.13, 0.98 * a]);
+        gfx.rect(px, py, pw, 6.0, [ACCENT[0], ACCENT[1], ACCENT[2], a]);
+        let centred = |gfx: &mut Gfx, text: &str, y: f32, size: f32, c: Color| {
+            let t = ellipsize(gfx, font, text, size, pw - 40.0);
+            let w = font.width(gfx, &t, size);
+            font.draw(gfx, &t, (VIEW_W - w) / 2.0, y, size, c);
+        };
+        if let Some(job) = &self.job {
+            centred(gfx, &format!("Converting \"{}\"", job.title), py + 30.0, 28.0, white);
+            centred(gfx, &job.progress.label(), py + 80.0, 20.0, dim);
+            let f = job.progress.fraction();
+            let (bx, by, bw, bh) = (px + 40.0, py + 130.0, pw - 80.0, 30.0);
+            gfx.rect(bx, by, bw, bh, [0.16, 0.15, 0.22, a]);
+            gfx.rect(bx, by, bw * f, bh, [ACCENT[0], ACCENT[1], ACCENT[2], a]);
+            centred(gfx, &format!("{}%", (f * 100.0).round() as u32), by + 5.0, 18.0, white);
+            centred(gfx, "Please wait: the menu is locked until it's done.", py + 190.0, 17.0, [0.55, 0.55, 0.62, a]);
+            return;
+        }
+        let buttons = self.prompt_buttons();
+        match &self.prompt {
+            Some(Prompt::Delete { outcome, title, yes, .. }) => {
+                let folder = outcome.dir.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+                centred(gfx, &format!("\"{title}\" converted"), py + 22.0, 28.0, white);
+                centred(gfx, &format!("{} songs, {} characters, {} stages, {} weeks, in \"{folder}\".", outcome.songs, outcome.characters, outcome.stages, outcome.weeks), py + 66.0, 18.0, dim);
+                if !outcome.notes.is_empty() {
+                    centred(gfx, &format!("{} notes on what was left out are in its conversion-report.txt.", outcome.notes.len()), py + 90.0, 16.0, [0.55, 0.55, 0.62, a]);
+                }
+                centred(gfx, "Delete the original Psych mod? Its folder is removed for good.", py + 126.0, 20.0, [1.0, 0.82, 0.35, a]);
+                for (k, [bx, by, bw, bh]) in buttons.into_iter().enumerate() {
+                    let on = (k == 0) == *yes;
+                    let label = if k == 0 { "Yes, delete it  (Y)" } else { "No, keep both  (N)" };
+                    let fill = match (k, on) {
+                        (0, true) => [0.62, 0.2, 0.24, a],
+                        (_, true) => [0.3, 0.24, 0.5, a],
+                        _ => [0.18, 0.17, 0.24, a],
+                    };
+                    gfx.rect(bx, by, bw, bh, fill);
+                    if on {
+                        frame(gfx, bx - 3.0, by - 3.0, bw + 6.0, bh + 6.0, 2.0, white);
+                    }
+                    let w = font.width(gfx, label, 19.0);
+                    font.draw(gfx, label, bx + (bw - w) / 2.0, by + (bh - font.line_height(19.0)) / 2.0, 19.0, white);
+                }
+            }
+            Some(Prompt::Message(msg)) => {
+                for (k, l) in wrap(gfx, font, msg, 20.0, pw - 60.0).iter().take(5).enumerate() {
+                    centred(gfx, l, py + 40.0 + k as f32 * 24.0, 20.0, white);
+                }
+                if let Some([bx, by, bw, bh]) = buttons.first().copied() {
+                    gfx.rect(bx, by, bw, bh, [0.3, 0.24, 0.5, a]);
+                    let w = font.width(gfx, "OK", 19.0);
+                    font.draw(gfx, "OK", bx + (bw - w) / 2.0, by + (bh - font.line_height(19.0)) / 2.0, 19.0, white);
+                }
+            }
+            None => {}
         }
     }
 
@@ -694,6 +978,7 @@ impl ModMenu {
         let (label, c) = match (m.kind, self.enabled(i)) {
             (ModKind::VSlice, true) => ("Enabled  (Space to switch off)", [0.16, 0.6, 0.3, a]),
             (ModKind::VSlice, false) => ("Disabled  (Space to switch on)", [0.3, 0.3, 0.36, a]),
+            (ModKind::Psych, _) => ("Convert to a V-Slice mod  (C)", [0.42, 0.28, 0.78, a]),
             _ => ("Can't be loaded (not a V-Slice mod)", [0.4, 0.18, 0.2, a]),
         };
         gfx.rect(sx, sy, sw, sh, c);
@@ -774,6 +1059,25 @@ impl ModMenu {
     }
 }
 
+/// Load the mods' icons in a texture scope of their own.
+pub(crate) fn load_icons(gfx: &mut Gfx, mods: &[ModInfo]) -> (Vec<Option<Icon>>, usize) {
+    let tex_mark = gfx.texture_mark();
+    let icons = mods
+        .iter()
+        .map(|m| {
+            let path = m.icon_path.as_ref()?;
+            let tex = gfx.load_texture(path).map_err(|e| log::warn!("mod icon: {e}")).ok()?;
+            let (w, h) = gfx.texture_size(tex);
+            // Psych: a strip of square frames.
+            let n = if m.kind == ModKind::Psych && h > 0.0 && w > h && (w % h).abs() < 0.5 { (w / h).round() as u32 } else { 1 };
+            let fw = if n > 1 { h } else { w };
+            Some(Icon { tex, frame: [0.0, 0.0, fw, h], frames: n })
+        })
+        .collect();
+    gfx.end_scope();
+    (icons, tex_mark)
+}
+
 /// A rectangle outline `t` px thick.
 fn frame(gfx: &mut Gfx, x: f32, y: f32, w: f32, h: f32, t: f32, c: Color) {
     gfx.rect(x, y, w, t, c);
@@ -783,7 +1087,7 @@ fn frame(gfx: &mut Gfx, x: f32, y: f32, w: f32, h: f32, t: f32, c: Color) {
 }
 
 /// Greedy word wrap to `width` px (long words are cut).
-fn wrap(gfx: &mut Gfx, font: &TtfFont, text: &str, size: f32, width: f32) -> Vec<String> {
+pub(crate) fn wrap(gfx: &mut Gfx, font: &TtfFont, text: &str, size: f32, width: f32) -> Vec<String> {
     let mut out = Vec::new();
     for para in text.split('\n') {
         let mut cur = String::new();
@@ -817,7 +1121,7 @@ fn wrap(gfx: &mut Gfx, font: &TtfFont, text: &str, size: f32, width: f32) -> Vec
 }
 
 /// Cut `text` with "…" to fit `width` px.
-fn ellipsize(gfx: &mut Gfx, font: &TtfFont, text: &str, size: f32, width: f32) -> String {
+pub(crate) fn ellipsize(gfx: &mut Gfx, font: &TtfFont, text: &str, size: f32, width: f32) -> String {
     if font.width(gfx, text, size) <= width {
         return text.to_owned();
     }

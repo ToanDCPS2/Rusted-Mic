@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 pub const LOGO_W: u32 = 760;
-pub const LOGO_H: u32 = 460;
+pub const LOGO_H: u32 = 476;
 
 // ---------- small math helpers ----------
 
@@ -297,9 +297,10 @@ fn paint_title(c: &mut Canvas, font: &fontdue::Font, text: &str, size: f32, cx: 
 /// The logo as RGBA pixels (`LOGO_W`×`LOGO_H`).
 pub fn render_logo() -> Vec<u8> {
     let mut c = Canvas::new(LOGO_W, LOGO_H);
-    paint_mic(&mut c, LOGO_W as f32 * 0.5 + 30.0, 140.0, -30.0, 1.05);
+    // The handle's rounded end reaches about 30 px below the title's baseline.
+    paint_mic(&mut c, LOGO_W as f32 * 0.5 + 30.0, 124.0, -30.0, 1.05);
     if let Some(font) = system_font(&["impact.ttf", "ariblk.ttf", "arialbd.ttf", "segoeuib.ttf"]) {
-        paint_title(&mut c, &font, "RUSTED MIC", 128.0, LOGO_W as f32 / 2.0, 395.0);
+        paint_title(&mut c, &font, "RUSTED MIC", 128.0, LOGO_W as f32 / 2.0, 379.0);
     }
     c.to_rgba()
 }

@@ -14,7 +14,7 @@ pub struct Strumline {
     pub notes: Vec<PlayNote>,
     /// Index of the first note that may still change state.
     cursor: usize,
-    keys_held: [bool; KEY_COUNT],
+    keys_held: [bool; MAX_KEY_COUNT],
     ghost_tap_timer: f64,
 }
 
@@ -41,7 +41,7 @@ impl Strumline {
             is_player,
             notes,
             cursor: 0,
-            keys_held: [false; KEY_COUNT],
+            keys_held: [false; MAX_KEY_COUNT],
             ghost_tap_timer: 0.0,
         }
     }
@@ -56,6 +56,15 @@ impl Strumline {
                 .take_while(|n| n.strum_time() <= limit)
                 .count();
         self.cursor..end
+    }
+
+    /// `applyNoteData`: this side's notes become `notes` (lanes of `keys`).
+    pub fn apply_note_data(&mut self, notes: impl IntoIterator<Item = (SongNoteData, NoteKindFlags)>, keys: usize) {
+        let mut notes: Vec<PlayNote> = notes.into_iter().map(|(d, f)| PlayNote::with_keys(d, f, keys)).collect();
+        notes.sort_by(|a, b| a.strum_time().total_cmp(&b.strum_time()));
+        self.notes = notes;
+        self.cursor = 0;
+        self.keys_held = [false; MAX_KEY_COUNT];
     }
 
     /// Index of the first note that may still change state.

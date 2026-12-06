@@ -23,6 +23,7 @@
 pub mod camera;
 pub mod conductor;
 pub mod constants;
+pub mod editor;
 pub mod play;
 pub mod scoring;
 pub mod song;

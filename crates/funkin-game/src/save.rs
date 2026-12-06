@@ -17,6 +17,8 @@ pub struct Save {
     pub level_scores: std::collections::HashMap<String, i64>,
     /// `Save.getSongScore`: best freeplay result, keyed `song:difficulty:variation`.
     pub song_scores: std::collections::HashMap<String, SongScore>,
+    /// `Save.favoriteSongs`: `song:variation` ids starred in freeplay.
+    pub favorite_songs: Vec<String>,
 }
 
 /// A song's saved best (`SaveScoreData`, the parts used here).
@@ -31,7 +33,7 @@ pub struct SongScore {
 
 impl Default for Save {
     fn default() -> Self {
-        Self { old_char: false, characters_seen: vec!["bf".into()], level_scores: Default::default(), song_scores: Default::default() }
+        Self { old_char: false, characters_seen: vec!["bf".into()], level_scores: Default::default(), song_scores: Default::default(), favorite_songs: Vec::new() }
     }
 }
 

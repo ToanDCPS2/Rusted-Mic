@@ -15,6 +15,7 @@ use std::time::Instant;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 /// Decoded audio: interleaved stereo `f32` at `rate` Hz.
+#[derive(Clone)]
 pub struct Pcm {
     pub samples: Vec<f32>,
     pub rate: u32,
@@ -31,22 +32,19 @@ impl Pcm {
     /// Decode an OGG Vorbis file.
     pub fn load_ogg(path: &Path) -> Result<Self, String> {
         let bytes = funkin_core::vfs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut reader = lewton::inside_ogg::OggStreamReader::new(std::io::Cursor::new(bytes))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::from_ogg_bytes(bytes).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Decode OGG Vorbis bytes (a chart file's audio).
+    pub fn from_ogg_bytes(bytes: Vec<u8>) -> Result<Self, String> {
+        let mut reader = lewton::inside_ogg::OggStreamReader::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
         let rate = reader.ident_hdr.audio_sample_rate;
         let channels = reader.ident_hdr.audio_channels as usize;
         let mut samples = Vec::new();
-        while let Some(packet) = reader
-            .read_dec_packet_itl()
-            .map_err(|e| format!("{}: {e}", path.display()))?
-        {
+        while let Some(packet) = reader.read_dec_packet_itl().map_err(|e| e.to_string())? {
             for frame in packet.chunks(channels.max(1)) {
                 let l = frame[0] as f32 / 32768.0;
-                let r = if channels > 1 {
-                    frame[1] as f32 / 32768.0
-                } else {
-                    l
-                };
+                let r = if channels > 1 { frame[1] as f32 / 32768.0 } else { l };
                 samples.push(l);
                 samples.push(r);
             }
@@ -71,7 +69,7 @@ impl Track {
     pub fn set_volume(&self, v: f32) {
         self.volume.store(v.to_bits(), Ordering::Relaxed);
     }
-    fn volume(&self) -> f32 {
+    pub fn volume(&self) -> f32 {
         f32::from_bits(self.volume.load(Ordering::Relaxed))
     }
 }
@@ -108,6 +106,11 @@ struct Clock {
     paused: AtomicBool,
     /// Master gain (f32 bits).
     master: AtomicU32,
+    /// Everything stands still and silent (the window lost focus: flixel's
+    /// `autoPause` pauses every sound, the pause music included).
+    frozen: AtomicBool,
+    /// Song playback rate (f32 bits): flixel's `music.pitch`, speed and pitch together.
+    pitch: AtomicU32,
     /// How many `Play` commands the audio thread has applied; `frame` belongs
     /// to the latest once this matches [`Audio::play`]'s return value.
     generation: AtomicU64,
@@ -147,6 +150,8 @@ struct Mixer {
     channels: usize,
     tracks: Vec<Arc<Track>>,
     frame: i64,
+    /// The part of a frame the song has advanced past `frame` (pitch != 1).
+    frac: f64,
     /// Loop region `[start, end)` in ms; the clock keeps counting through it.
     looped: Option<(f64, f64)>,
     /// (sound, position, volume, id, paused)
@@ -165,6 +170,7 @@ impl Mixer {
                     self.tracks = tracks;
                     self.looped = looped.filter(|(a, b)| b > a);
                     self.frame = (start_ms / 1000.0 * self.rate as f64).round() as i64;
+                    self.frac = 0.0;
                     self.generation += 1;
                     self.clock.playing.store(true, Ordering::Release);
                 }
@@ -208,10 +214,15 @@ impl Mixer {
         let rate = self.rate as f64;
         let master = f32::from_bits(self.clock.master.load(Ordering::Relaxed));
         let paused = self.paused;
+        let pitch = f32::from_bits(self.clock.pitch.load(Ordering::Relaxed)).max(0.0) as f64;
+        if self.clock.frozen.load(Ordering::Relaxed) {
+            out.iter_mut().for_each(|s| *s = 0.0);
+            return;
+        }
         for frame in out.chunks_mut(ch) {
             let (mut l, mut r) = (0.0f32, 0.0f32);
             if self.frame >= 0 && !paused {
-                let mut ms = self.frame as f64 / rate * 1000.0;
+                let mut ms = (self.frame as f64 + self.frac) / rate * 1000.0;
                 if let Some((a, b)) = self.looped {
                     if ms >= b {
                         ms = a + (ms - a).rem_euclid(b - a);
@@ -245,7 +256,10 @@ impl Mixer {
                 *pos += t.pcm.rate as f64 / rate;
             }
             if !self.tracks.is_empty() && !paused {
-                self.frame += 1;
+                self.frac += pitch;
+                let whole = self.frac.floor();
+                self.frame += whole as i64;
+                self.frac -= whole;
             }
             frame[0] = (l * master).clamp(-1.0, 1.0);
             if ch > 1 {
@@ -296,6 +310,8 @@ impl Audio {
             playing: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             master: AtomicU32::new(1.0f32.to_bits()),
+            frozen: AtomicBool::new(false),
+            pitch: AtomicU32::new(1.0f32.to_bits()),
             generation: AtomicU64::new(0),
         });
         let _ = epoch();
@@ -306,6 +322,7 @@ impl Audio {
             channels,
             tracks: Vec::new(),
             frame: 0,
+            frac: 0.0,
             looped: None,
             sfx: Vec::new(),
             paused: false,
@@ -334,6 +351,7 @@ impl Audio {
     /// at the head of the next buffer.
     /// Returns an id for [`Audio::started`].
     pub fn play(&self, tracks: Vec<Arc<Track>>, start_ms: f64) -> u64 {
+        self.set_pitch(1.0);
         let _ = self.tx.send(Command::Play { tracks, start_ms, looped: None });
         self.plays.fetch_add(1, Ordering::AcqRel) + 1
     }
@@ -348,6 +366,7 @@ impl Audio {
     /// Start looping music: plays from `start_ms`, wrapping `[loop_start, loop_end)`.
     /// The clock (`song_time_at`) keeps increasing across loops.
     pub fn play_looped(&self, tracks: Vec<Arc<Track>>, start_ms: f64, loop_start: f64, loop_end: f64) -> u64 {
+        self.set_pitch(1.0);
         let _ = self.tx.send(Command::Play { tracks, start_ms, looped: Some((loop_start, loop_end)) });
         self.plays.fetch_add(1, Ordering::AcqRel) + 1
     }
@@ -370,6 +389,16 @@ impl Audio {
     /// Loop `track` (from source frame `start`) over everything else; None stops it.
     pub fn set_overlay(&self, track: Option<(Arc<Track>, f64)>) {
         let _ = self.tx.send(Command::Overlay(track));
+    }
+
+    /// The song's playback rate (`FlxG.sound.music.pitch`).
+    pub fn set_pitch(&self, pitch: f32) {
+        self.clock.pitch.store(pitch.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Hold every sound where it is, silent, until unfrozen.
+    pub fn set_frozen(&self, frozen: bool) {
+        self.clock.frozen.store(frozen, Ordering::Relaxed);
     }
 
     /// Master volume for everything (0..1, already curved).
@@ -428,6 +457,7 @@ impl Audio {
         } else {
             ((at_ns - cb_ns as f64) / 1e6).clamp(-100.0, 100.0)
         };
-        base_ms + since_ms - latency_ms
+        let pitch = f32::from_bits(self.clock.pitch.load(Ordering::Relaxed)) as f64;
+        base_ms + (since_ms - latency_ms) * pitch
     }
 }

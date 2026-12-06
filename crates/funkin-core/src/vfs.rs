@@ -257,15 +257,33 @@ fn parse_json(b: &[u8]) -> Result<serde_json::Value, String> {
 }
 
 /// Polymod JSON merge: a JSON Patch array (`add`, `remove`, `replace`,
-/// `move`, `copy`, `test`), or an object merged key by key.
+/// `move`, `copy`, `test`), or an object merged key by key. An array inside
+/// the list is a group applied all or nothing: a failed `test` (or any
+/// error) in it leaves the document as it was. A failed `test` at the top
+/// level stops the rest of the list.
 fn json_merge(base: &[u8], patch: &[u8]) -> Result<Vec<u8>, String> {
     use serde_json::Value;
     let mut doc = parse_json(base)?;
     match parse_json(patch)? {
         Value::Array(ops) => {
             for op in ops {
-                if let Err(e) = json_patch_op(&mut doc, &op) {
-                    log::warn!("json patch {op}: {e}");
+                match op {
+                    Value::Array(group) => {
+                        let mut trial = doc.clone();
+                        match group.iter().try_for_each(|op| json_patch_op(&mut trial, op)) {
+                            Ok(()) => doc = trial,
+                            Err(e) if e.starts_with(TEST_FAILED) => log::debug!("json patch group skipped: {e}"),
+                            Err(e) => log::warn!("json patch group {}: {e}", Value::Array(group)),
+                        }
+                    }
+                    op => match json_patch_op(&mut doc, &op) {
+                        Ok(()) => {}
+                        Err(e) if e.starts_with(TEST_FAILED) => {
+                            log::debug!("json patch stopped: {e}");
+                            break;
+                        }
+                        Err(e) => log::warn!("json patch {op}: {e}"),
+                    },
                 }
             }
         }
@@ -346,6 +364,8 @@ fn json_remove(doc: &mut serde_json::Value, ptr: &str) -> Result<serde_json::Val
     }
 }
 
+const TEST_FAILED: &str = "test failed:";
+
 fn json_patch_op(doc: &mut serde_json::Value, op: &serde_json::Value) -> Result<(), String> {
     let kind = op.get("op").and_then(|v| v.as_str()).ok_or("no op")?;
     let path = op.get("path").and_then(|v| v.as_str()).ok_or("no path")?;
@@ -359,7 +379,19 @@ fn json_patch_op(doc: &mut serde_json::Value, op: &serde_json::Value) -> Result<
             let v = if kind == "move" { json_remove(doc, from)? } else { doc.pointer(from).cloned().ok_or("no such path")? };
             json_add(doc, path, v, false)
         }
-        "test" => Ok(()),
+        "test" => {
+            let found = doc.pointer(path);
+            let pass = match op.get("value") {
+                Some(v) => found == Some(v),
+                None => found.is_some(),
+            };
+            let inverse = op.get("inverse").and_then(|v| v.as_bool()).unwrap_or(false);
+            if pass != inverse {
+                Ok(())
+            } else {
+                Err(format!("{TEST_FAILED} {path}"))
+            }
+        }
         _ => Err(format!("unknown op {kind}")),
     }
 }
@@ -563,6 +595,19 @@ impl PackWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patch_groups_and_tests() {
+        let base = br#"{"pd":{"c":{}}}"#;
+        let patch = br#"[
+            [{"op":"test","path":"/pd/c/alt","inverse":true},{"op":"add","path":"/pd/c/alt","value":[]}],
+            [{"op":"add","path":"/pd/c/alt/-","value":"sonic"}],
+            [{"op":"test","path":"/pd/c/alt","inverse":true},{"op":"add","path":"/pd/c/alt","value":["lost"]}],
+            [{"op":"test","path":"/pd/c/alt/0","value":"sonic"},{"op":"add","path":"/pd/ok","value":1}]
+        ]"#;
+        let out: serde_json::Value = serde_json::from_slice(&json_merge(base, patch).unwrap()).unwrap();
+        assert_eq!(out, serde_json::json!({"pd":{"c":{"alt":["sonic"]},"ok":1}}));
+    }
 
     #[test]
     fn round_trip() {

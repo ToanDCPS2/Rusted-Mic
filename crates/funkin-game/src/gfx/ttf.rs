@@ -1,6 +1,7 @@
 //! `FlxText` with the game's TrueType fonts (`5by7`, `VCR OSD Mono`), which are
 //! extracted from the user's own `Funkin.exe` at import. Glyphs are rasterised
-//! with `fontdue` on first use and cached as white alpha textures per size.
+//! with `fontdue` on first use, per size, into white alpha atlas pages shared by
+//! the font, so a run of text is one draw instead of one per letter.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -11,8 +12,48 @@ use super::{Color, Gfx, TexId};
 /// `FlxText` pads its text field by 2 px on each side.
 const GUTTER: f32 = 2.0;
 
+/// Space between glyphs on an atlas page, so smooth sampling at a glyph's edge
+/// doesn't pick up its neighbour.
+const PAD: u32 = 1;
+/// The first page's side; later pages double, up to [`MAX_PAGE`].
+const FIRST_PAGE: u32 = 256;
+const MAX_PAGE: u32 = 1024;
+
+/// One atlas texture, filled shelf by shelf (rows of glyphs, left to right).
+struct Page {
+    tex: TexId,
+    size: u32,
+    x: u32,
+    y: u32,
+    shelf_h: u32,
+}
+
+impl Page {
+    /// Room for a `w`×`h` glyph (plus padding): its top-left, or `None` when full.
+    fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
+        let (w, h) = (w + 2 * PAD, h + 2 * PAD);
+        if w > self.size || h > self.size {
+            return None;
+        }
+        if self.x + w > self.size {
+            self.x = 0;
+            self.y += self.shelf_h;
+            self.shelf_h = 0;
+        }
+        if self.y + h > self.size {
+            return None;
+        }
+        let at = (self.x + PAD, self.y + PAD);
+        self.x += w;
+        self.shelf_h = self.shelf_h.max(h);
+        Some(at)
+    }
+}
+
 struct Glyph {
     tex: Option<TexId>,
+    /// Top-left of the glyph in `tex` (an atlas page, or its own texture at 0, 0).
+    src: [f32; 2],
     w: f32,
     h: f32,
     xmin: f32,
@@ -25,6 +66,7 @@ pub struct TtfFont {
     /// Line pitch per em (see [`Self::load`]).
     em: Option<f32>,
     glyphs: RefCell<HashMap<(char, u32), Glyph>>,
+    pages: RefCell<Vec<Page>>,
 }
 
 impl TtfFont {
@@ -38,7 +80,7 @@ impl TtfFont {
             (f.ascender() as f32 - f.descender() as f32 - f.line_gap() as f32).max(0.0) / upm
         });
         let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok(Self { font, em, glyphs: RefCell::new(HashMap::new()) })
+        Ok(Self { font, em, glyphs: RefCell::new(HashMap::new()), pages: RefCell::new(Vec::new()) })
     }
 
     /// Height of one line, as the original spaces lines (rounded up, as
@@ -64,13 +106,52 @@ impl TtfFont {
         let mut cache = self.glyphs.borrow_mut();
         let g = cache.entry(key).or_insert_with(|| {
             let (m, cov) = self.font.rasterize(c, key.1 as f32);
-            let tex = (m.width > 0 && m.height > 0).then(|| {
+            let (mut tex, mut src) = (None, [0.0; 2]);
+            if m.width > 0 && m.height > 0 {
+                let (w, h) = (m.width as u32, m.height as u32);
                 let rgba: Vec<u8> = cov.iter().flat_map(|&a| [255, 255, 255, a]).collect();
-                gfx.upload_rgba(m.width as u32, m.height as u32, &rgba)
-            });
-            Glyph { tex, w: m.width as f32, h: m.height as f32, xmin: m.xmin as f32, ymin: m.ymin as f32, advance: m.advance_width }
+                match self.place(gfx, w, h) {
+                    Some((page, x, y)) => {
+                        gfx.write_rgba(page, x, y, w, h, &rgba);
+                        tex = Some(page);
+                        src = [x as f32, y as f32];
+                    }
+                    // Bigger than a page: a texture of its own.
+                    None => tex = Some(gfx.with_scope(0, |g| g.upload_rgba(w, h, &rgba))),
+                }
+            }
+            Glyph { tex, src, w: m.width as f32, h: m.height as f32, xmin: m.xmin as f32, ymin: m.ymin as f32, advance: m.advance_width }
         });
         f(g)
+    }
+
+    /// Room for a `w`×`h` glyph on an atlas page (a new one when the last is full).
+    fn place(&self, gfx: &mut Gfx, w: u32, h: u32) -> Option<(TexId, u32, u32)> {
+        let mut pages = self.pages.borrow_mut();
+        if let Some(p) = pages.last_mut() {
+            if let Some((x, y)) = p.alloc(w, h) {
+                return Some((p.tex, x, y));
+            }
+        }
+        let mut size = pages.last().map_or(FIRST_PAGE, |p| (p.size * 2).min(MAX_PAGE));
+        // A big glyph gets a bigger page, but never past the largest.
+        while size < MAX_PAGE && (w + 2 * PAD > size || h + 2 * PAD > size) {
+            size *= 2;
+        }
+        if w + 2 * PAD > size || h + 2 * PAD > size {
+            return None;
+        }
+        let mut p = Page { tex: gfx.new_writable(size, size), size, x: 0, y: 0, shelf_h: 0 };
+        let (x, y) = p.alloc(w, h)?;
+        let tex = p.tex;
+        pages.push(p);
+        Some((tex, x, y))
+    }
+
+    /// Width of `text` at `size` px (without the gutter), without a renderer.
+    pub fn measure(&self, text: &str, size: f32) -> f32 {
+        let px = size.round();
+        text.chars().map(|c| self.font.metrics(c, px).advance_width).sum()
     }
 
     /// Width of `text` at `size` px (without the gutter).
@@ -85,9 +166,9 @@ impl TtfFont {
         let base = GUTTER + self.ascent(size);
         let mut pen = GUTTER;
         for c in text.chars() {
-            let (tex, gx, gy, w, h, adv) = self.with_glyph(gfx, c, size, |g| (g.tex, pen + g.xmin, base - g.ymin - g.h, g.w, g.h, g.advance));
+            let (tex, src, gx, gy, w, h, adv) = self.with_glyph(gfx, c, size, |g| (g.tex, g.src, pen + g.xmin, base - g.ymin - g.h, g.w, g.h, g.advance));
             if let Some(t) = tex {
-                gfx.image(t, [0.0, 0.0, w, h], x + gx * sx, y + gy * sy, w * sx, h * sy, color);
+                gfx.image(t, [src[0], src[1], w, h], x + gx * sx, y + gy * sy, w * sx, h * sy, color);
             }
             pen += adv;
         }

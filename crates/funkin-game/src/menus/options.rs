@@ -45,19 +45,30 @@ enum Pending {
 
 const MAIN_ITEMS: [&str; 5] = ["PREFERENCES", "CONTROLS", "LAG ADJUSTMENT", "CLEAR SAVE DATA", "EXIT"];
 
-enum PrefKind {
+pub(crate) enum PrefKind {
     Check(fn(&Settings) -> bool, fn(&mut Settings, bool)),
     Num { get: fn(&Settings) -> i32, set: fn(&mut Settings, i32), min: i32, max: i32, step: i32, pct: bool },
     Enum { names: &'static [&'static str], get: fn(&Settings) -> usize, set: fn(&mut Settings, usize) },
 }
 
-struct Pref {
-    name: &'static str,
-    desc: &'static str,
-    kind: PrefKind,
+pub(crate) struct Pref {
+    pub(crate) name: &'static str,
+    pub(crate) desc: &'static str,
+    pub(crate) kind: PrefKind,
 }
 
-fn prefs() -> Vec<Pref> {
+/// A preference that can't be changed now: the engine HUDs (Psych, Leather,
+/// Forever) shut each other out.
+pub(crate) fn pref_blocked(name: &str, s: &Settings) -> bool {
+    match name {
+        "Psych Engine HUD" => s.leather_hud || s.forever_hud,
+        "Leather Engine HUD" => s.psych_hud || s.forever_hud,
+        "Forever Engine HUD" => s.psych_hud || s.leather_hud,
+        _ => false,
+    }
+}
+
+pub(crate) fn prefs() -> Vec<Pref> {
     use PrefKind::*;
     vec![
         Pref { name: "Naughtyness", desc: "When enabled, raunchy content (such as swearing, etc.) is displayed.", kind: Check(|s| s.naughtyness, |s, v| s.naughtyness = v) },
@@ -65,8 +76,21 @@ fn prefs() -> Vec<Pref> {
         Pref { name: "Middlescroll", desc: "When enabled, your notes are centered and the opponent's notes move to the sides.", kind: Check(|s| s.middlescroll, |s, v| s.middlescroll = v) },
         Pref { name: "Hide Opponent Notes", desc: "When enabled, the opponent's strumline and notes are hidden.", kind: Check(|s| s.hide_opponent_notes, |s, v| s.hide_opponent_notes = v) },
         Pref { name: "Ghost Tapping", desc: "When enabled, pressing a key with no note to hit doesn't count as a miss.", kind: Check(|s| s.ghost_tapping, |s, v| s.ghost_tapping = v) },
-        Pref { name: "Psych Engine Time Bar", desc: "When enabled, a bar at the top of the screen shows how much of the song is left, like in Psych Engine.", kind: Check(|s| s.psych_time_bar, |s, v| s.psych_time_bar = v) },
-        Pref { name: "Psych Engine Health Bar", desc: "When enabled, the health bar uses the characters' colours, like in Psych Engine.", kind: Check(|s| s.psych_health_bar, |s, v| s.psych_health_bar = v) },
+        Pref {
+            name: "Psych Engine HUD",
+            desc: "Psych Engine's time bar and coloured health bar. Can't be on with another engine's HUD.",
+            kind: Check(|s| s.psych_hud, |s, v| s.psych_hud = v),
+        },
+        Pref {
+            name: "Leather Engine HUD",
+            desc: "Leather Engine's time bar, score line and ratings count. Can't be on with another engine's HUD.",
+            kind: Check(|s| s.leather_hud, |s, v| s.leather_hud = v),
+        },
+        Pref {
+            name: "Forever Engine HUD",
+            desc: "Forever Engine's score line, song title and note layout. Can't be on with another engine's HUD.",
+            kind: Check(|s| s.forever_hud, |s, v| s.forever_hud = v),
+        },
         Pref { name: "Note Splashes", desc: "When enabled, hitting a note perfectly makes it splash.", kind: Check(|s| s.note_splashes, |s, v| s.note_splashes = v) },
         Pref { name: "Antialiasing", desc: "When disabled, graphics are drawn without smoothing. Can look sharper and run faster on slow computers.", kind: Check(|s| s.antialiasing, |s, v| s.antialiasing = v) },
         Pref { name: "Strumline Background", desc: "Show a semi-transparent background behind the strumline.", kind: Num { get: |s| s.strumline_background, set: |s, v| s.strumline_background = v, min: 0, max: 100, step: 10, pct: true } },
@@ -585,7 +609,15 @@ impl Options {
             },
             Page::Prefs => match code {
                 KeyCode::ArrowUp | KeyCode::ArrowDown => {
-                    self.pref_sel = nav(self.pref_sel, self.pref_list.len(), if code == KeyCode::ArrowUp { -1 } else { 1 });
+                    let dir = if code == KeyCode::ArrowUp { -1 } else { 1 };
+                    self.pref_sel = nav(self.pref_sel, self.pref_list.len(), dir);
+                    // Greyed-out options are passed over.
+                    for _ in 0..self.pref_list.len() {
+                        if !pref_blocked(self.pref_list[self.pref_sel].name, settings) {
+                            break;
+                        }
+                        self.pref_sel = nav(self.pref_sel, self.pref_list.len(), dir);
+                    }
                     self.sfx(audio, &self.scroll_sfx, 0.4);
                 }
                 KeyCode::ArrowLeft | KeyCode::ArrowRight if !repeat => {
@@ -594,7 +626,7 @@ impl Options {
                     self.step_pref(settings, if right { 1 } else { -1 }, true);
                 }
                 KeyCode::Enter if !repeat => {
-                    if matches!(self.pref_list[self.pref_sel].kind, PrefKind::Check(..)) {
+                    if matches!(self.pref_list[self.pref_sel].kind, PrefKind::Check(..)) && !pref_blocked(self.pref_list[self.pref_sel].name, settings) {
                         self.accept(audio, self.pref_sel, Pending::Pref(self.pref_sel));
                     }
                 }
@@ -783,7 +815,8 @@ impl Options {
                 }
             },
             Pending::Pref(i) => {
-                if let PrefKind::Check(get, set) = self.pref_list[i].kind {
+                if let (PrefKind::Check(get, set), false) = (&self.pref_list[i].kind, pref_blocked(self.pref_list[i].name, settings)) {
+                    let (get, set) = (*get, *set);
                     let v = !get(settings);
                     set(settings, v);
                     if v {
@@ -1170,6 +1203,8 @@ impl Options {
                 continue;
             }
             let selected = i == self.pref_sel;
+            let blocked = pref_blocked(p.name, settings);
+            let dim = if blocked { 0.25 } else { 1.0 };
             let mut x = if selected { 150.0 } else { 120.0 };
             match &p.kind {
                 PrefKind::Check(get, _) => {
@@ -1184,7 +1219,7 @@ impl Options {
                             // setGraphicSize(width * 0.7): scaled about the frame's centre.
                             let f0 = &atlas.frames[st.frames.first().copied().unwrap_or(0)];
                             let (ox, oy) = (f0.frame_w * 0.15, f0.frame_h * 0.15);
-                            atlas.draw(gfx, f, ox - off[0], 120.0 * i as f32 - scroll + oy - off[1], 0.7, WHITE);
+                            atlas.draw(gfx, f, ox - off[0], 120.0 * i as f32 - scroll + oy - off[1], 0.7, [1.0, 1.0, 1.0, dim]);
                         }
                     }
                 }
@@ -1202,7 +1237,7 @@ impl Options {
             if self.flickered(i, Page::Prefs) {
                 continue;
             }
-            let a = if selected { 1.0 } else { IDLE_ALPHA };
+            let a = if selected { 1.0 } else { IDLE_ALPHA } * dim;
             fonts.bold.draw(gfx, p.name, x, y, 1.0, [1.0, 1.0, 1.0, a]);
         }
         // Description: VCR 32 in a 1180-wide centred FlxText. `createPrefDescription`

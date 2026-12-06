@@ -19,7 +19,7 @@ const STEEL: Color = [0.80, 0.81, 0.84, 1.0];
 const DIM: Color = [0.62, 0.58, 0.55, 1.0];
 const ERROR: Color = [1.0, 0.45, 0.38, 1.0];
 /// The Funkin' release this port is based on.
-pub const BASED_ON: &str = "0.8.6";
+pub const BASED_ON: &str = crate::BASED_ON;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Button {

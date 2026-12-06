@@ -277,6 +277,27 @@ impl Interp {
         v
     }
 
+    /// Script classes with `name` (a script class) among their ancestors.
+    pub fn subclasses_of(&self, name: &str) -> Vec<Rc<ScriptClass>> {
+        let mut v: Vec<_> = self
+            .classes
+            .values()
+            .filter(|c| {
+                let mut p = c.parent.borrow().clone();
+                while let Some(cls) = p {
+                    if &*cls.decl.name == name {
+                        return true;
+                    }
+                    p = cls.parent.borrow().clone();
+                }
+                false
+            })
+            .cloned()
+            .collect();
+        v.sort_by(|a, b| a.decl.name.cmp(&b.decl.name));
+        v
+    }
+
     pub fn class(&self, name: &str) -> Option<Rc<ScriptClass>> {
         self.classes.get(name).cloned()
     }
@@ -396,7 +417,8 @@ impl Interp {
         let r = self.eval(host, &frame, &c.def.body);
         self.depth -= 1;
         match r {
-            Ok(_) => Ok(Value::Null),
+            // As hscript: a function without `return` gives its last expression's value.
+            Ok(v) => Ok(v),
             Err(Flow::Return(v)) => Ok(v),
             Err(Flow::Break | Flow::Continue) => Ok(Value::Null),
             Err(e) => Err(e),
@@ -543,6 +565,8 @@ impl Interp {
                     None => Err(err(format!("{en} has no value {name}"))),
                 }
             }
+            // `Reflect.getProperty` on a number or bool: null, not an error.
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) => Ok(crate::builtins::field(obj, name).unwrap_or(Value::Null)),
             _ => crate::builtins::field(obj, name).ok_or_else(|| err(format!("{} has no field {name}", obj.type_name()))),
         }
     }
@@ -705,6 +729,12 @@ impl Interp {
             inst.fields.borrow_mut().insert(name.into(), v);
             return Ok(());
         }
+        // A static function assigning an undeclared (or instance) variable:
+        // hscript keeps it as a script variable; here, a static of the class.
+        if let Some(c) = &f.class {
+            c.statics.borrow_mut().insert(name.into(), v);
+            return Ok(());
+        }
         Err(err(format!("assigned unknown variable {name}")))
     }
 
@@ -752,6 +782,10 @@ impl Interp {
                 match short {
                     "Map" | "StringMap" | "IntMap" | "ObjectMap" => return Ok(Value::Map(Rc::new(RefCell::new(MapData::default())))),
                     "Array" => return Ok(Value::array(vec![])),
+                    "Path" => {
+                        let a = args.first().filter(|v| !v.is_null()).map(|v| v.to_string()).unwrap_or_default();
+                        return Ok(crate::builtins::new_path(&a));
+                    }
                     _ => {}
                 }
                 host.construct(self, short, args).map_err(err)

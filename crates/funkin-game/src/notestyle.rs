@@ -88,8 +88,6 @@ pub struct NoteSkin {
     pub notes: Atlas,
     pub note_frames: [usize; 4],
     pub note_scale: f32,
-    /// Each lane's note height after scaling (its hitbox).
-    pub note_h: [f32; 4],
     pub strum: Atlas,
     pub statics: [Anim; 4],
     pub presses: [Anim; 4],
@@ -110,6 +108,7 @@ pub struct NoteSkin {
     /// `getComboNumSpriteOffsets` per digit.
     pub digit_off: [[f32; 2]; 10],
     pub digits: [TexId; 10],
+    pub digit_sizes: [(f32, f32); 10],
     pub digit_scale: f32,
     /// Popups fade in two steps (`EaseUtil.stepped(2)`).
     pub popup_pixel: bool,
@@ -187,7 +186,6 @@ impl NoteSkin {
             let prefix = style.str("note", &["data", d, "prefix"]).unwrap_or("");
             notes.prefix(prefix).frames.first().copied().unwrap_or(0)
         });
-        let note_h = note_frames.map(|f| notes.frames.get(f).map(|f| f.frame_h).unwrap_or(0.0) * note_scale);
 
         // Receptors.
         let strum = atlas(gfx, "noteStrumline")?;
@@ -296,7 +294,6 @@ impl NoteSkin {
         Ok(Self {
             note_scale,
             note_frames,
-            note_h,
             statics,
             presses,
             confirms,
@@ -312,6 +309,7 @@ impl NoteSkin {
             rating_scale: style.scale("judgementSick"),
             rating_off: ["judgementSick", "judgementGood", "judgementBad", "judgementShit"].map(|k| style.offsets(k)),
             digit_off: std::array::from_fn(|i| style.offsets(&format!("comboNumber{i}"))),
+            digit_sizes: digits.map(|t| gfx.texture_size(t)),
             digits,
             digit_scale: style.scale("comboNumber0"),
             popup_pixel: style.is_pixel("judgementSick"),

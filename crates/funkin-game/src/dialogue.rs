@@ -6,6 +6,7 @@
 //! overridable method goes through the bound script instance first, and its
 //! `super.method()` lands back here (see [`native`]).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use funkin_core::camera::GameCamera;
@@ -183,11 +184,42 @@ pub struct DialogueBox {
     pub alpha: f32,
     /// (animation, finished) last frame, for `onAnimationFinished`.
     last: (String, bool),
+    offs: AnimOffsets,
+}
+
+/// `animOffsets`: speakers and boxes move by their animation's offset in
+/// screen pixels (`x = globalOffsets + originalPosition + animOffsets`), not
+/// the way characters' sprite offsets work.
+#[derive(Default)]
+struct AnimOffsets {
+    by_anim: HashMap<String, [f32; 2]>,
+    cur: [f32; 2],
+}
+
+impl AnimOffsets {
+    /// Take the offsets out of the sprite's animations (so it doesn't apply them too).
+    fn take(sprite: &mut Actor, anims: &[AnimationData]) -> Self {
+        let mut by_anim = HashMap::new();
+        for a in anims {
+            by_anim.insert(a.name.clone(), [a.offsets[0] as f32, a.offsets[1] as f32]);
+            sprite.set_anim_offsets(&a.name, 0.0, 0.0);
+        }
+        Self { by_anim, cur: [0.0; 2] }
+    }
+
+    /// `applyAnimationOffsets(name)`: how far to move from the current offset.
+    fn apply(&mut self, name: &str) -> [f32; 2] {
+        let o = self.by_anim.get(name).copied().unwrap_or([0.0; 2]);
+        let d = [o[0] - self.cur[0], o[1] - self.cur[1]];
+        self.cur = o;
+        d
+    }
 }
 
 pub struct Speaker {
     pub id: String,
     pub sprite: Actor,
+    offs: AnimOffsets,
     pub script: Value,
 }
 
@@ -195,6 +227,9 @@ struct Music {
     track: Arc<Track>,
     /// (from, to, duration, elapsed)
     fade: Option<(f32, f32, f64, f64)>,
+    /// Where it is (source frames), to pick up from after the pause music.
+    pos: f64,
+    paused: bool,
 }
 
 pub struct Conversation {
@@ -424,6 +459,13 @@ pub fn update(interp: &mut Interp, ctx: &mut Ctx, dt: f64) {
             let _ = fade;
         }
         if let Some(m) = &mut c.music {
+            if !m.paused {
+                m.pos += dt * m.track.pcm.rate as f64;
+                let len = m.track.pcm.frames() as f64;
+                if len > 0.0 {
+                    m.pos %= len;
+                }
+            }
             if let Some((from, to, dur, t)) = &mut m.fade {
                 *t += dt;
                 let k = if *dur > 0.0 { (*t / *dur).min(1.0) } else { 1.0 } as f32;
@@ -603,14 +645,38 @@ fn conv_native(interp: &mut Interp, ctx: &mut Ctx, name: &str, a: Vec<Value>) ->
                     track.set_volume(if fade.is_some() { 0.0 } else { 1.0 });
                     ctx.audio.set_overlay(Some((track.clone(), 0.0)));
                     if let Some(c) = conv(ctx) {
-                        c.music = Some(Music { track, fade });
+                        c.music = Some(Music { track, fade, pos: 0.0, paused: false });
                     }
                 }
                 Some(Err(e)) => log::warn!("dialogue music {}: {e}", asset.asset),
                 None => log::warn!("dialogue music {} not found", asset.asset),
             }
         }
-        "pauseMusic" | "resumeMusic" | "pause" | "resume" => {}
+        "pause" => {
+            vcall(interp, ctx, Who::Conv, "pauseMusic", vec![]);
+        }
+        "resume" => {
+            vcall(interp, ctx, Who::Conv, "resumeMusic", vec![]);
+        }
+        "pauseMusic" => {
+            // The overlay is freed for the pause music; the position stays.
+            let audio = ctx.audio;
+            if let Some(m) = conv(ctx).and_then(|c| c.music.as_mut()) {
+                if !m.paused {
+                    m.paused = true;
+                    audio.set_overlay(None);
+                }
+            }
+        }
+        "resumeMusic" => {
+            let audio = ctx.audio;
+            if let Some(m) = conv(ctx).and_then(|c| c.music.as_mut()) {
+                if m.paused {
+                    m.paused = false;
+                    audio.set_overlay(Some((m.track.clone(), m.pos)));
+                }
+            }
+        }
         "setupBackdrop" => {
             if let Some(c) = conv(ctx) {
                 c.backdrop = c.data.backdrop.as_ref().filter(|b| b.kind == "solid").map(|b| (color(&b.color), b.fade_time, 0.0));
@@ -643,8 +709,9 @@ fn conv_native(interp: &mut Interp, ctx: &mut Ctx, name: &str, a: Vec<Value>) ->
             sprite.y = (VIEW_H - fh) / 2.0 + data.offsets[1] as f32;
             sprite.scale = [data.scale as f32; 2];
             sprite.flip_x = data.flip_x;
+            let offs = AnimOffsets::take(&mut sprite, &data.animations);
             if let Some(c) = conv(ctx) {
-                c.speaker = Some(Speaker { id: next.clone(), sprite, script: Value::Null });
+                c.speaker = Some(Speaker { id: next.clone(), sprite, script: Value::Null, offs });
             }
             let script = bind(interp, ctx, "Speaker", &next, who_ref(Who::Speaker));
             if let Some(s) = conv(ctx).and_then(|c| c.speaker.as_mut()) {
@@ -684,6 +751,7 @@ fn conv_native(interp: &mut Interp, ctx: &mut Ctx, name: &str, a: Vec<Value>) ->
             sprite.x = gx;
             sprite.y = gy;
             sprite.scale = [data.scale as f32; 2];
+            let offs = AnimOffsets::take(&mut sprite, &data.animations);
             let t = &data.text;
             let text = TypeText {
                 prefix: String::new(),
@@ -704,7 +772,7 @@ fn conv_native(interp: &mut Interp, ctx: &mut Ctx, name: &str, a: Vec<Value>) ->
                 sound_id: None,
             };
             if let Some(c) = conv(ctx) {
-                c.dbox = Some(DialogueBox { id: next.clone(), sprite, text, script: Value::Null, alpha: 1.0, last: (String::new(), false) });
+                c.dbox = Some(DialogueBox { id: next.clone(), sprite, text, script: Value::Null, alpha: 1.0, last: (String::new(), false), offs });
             }
             let script = bind(interp, ctx, "DialogueBox", &next, who_ref(Who::Box));
             if let Some(b) = conv(ctx).and_then(|c| c.dbox.as_mut()) {
@@ -738,7 +806,32 @@ fn conv_native(interp: &mut Interp, ctx: &mut Ctx, name: &str, a: Vec<Value>) ->
         "endOutro" => end_outro(interp, ctx),
         "advanceConversation" => advance(interp, ctx),
         "skipConversation" => dispatch_all(interp, ctx, "onDialogueSkip"),
-        "refresh" | "kill" | "revive" | "resetConversation" => {}
+        "startConversation" => dispatch_all(interp, ctx, "onDialogueStart"),
+        "resetConversation" => {
+            // Back to the first entry, with no music, speaker, box or backdrop.
+            let audio = ctx.audio;
+            if let Some(c) = conv(ctx) {
+                c.entry = 0;
+                c.line = 0;
+                c.state = "Start".into();
+                c.outro = None;
+                c.alpha = 1.0;
+                if let Some(m) = c.music.take() {
+                    if !m.paused {
+                        audio.set_overlay(None);
+                    }
+                }
+                if let Some(b) = c.dbox.take() {
+                    if let Some(id) = b.text.sound_id {
+                        audio.stop_sfx(id);
+                    }
+                }
+                c.speaker = None;
+                c.backdrop = None;
+            }
+            vcall(interp, ctx, Who::Conv, "startConversation", vec![]);
+        }
+        "refresh" | "kill" | "revive" => {}
         m if m.starts_with("on") => {}
         _ => return Ok(None),
     }
@@ -783,6 +876,12 @@ fn box_native(interp: &mut Interp, ctx: &mut Ctx, name: &str, a: Vec<Value>) -> 
                 }
             }
             b.sprite.play(&n, arg(&a, 1).truthy(), false);
+            // The whole box (and its text) moves by the animation's offset.
+            let d = b.offs.apply(&n);
+            b.sprite.x += d[0];
+            b.sprite.y += d[1];
+            b.text.x += d[0];
+            b.text.y += d[1];
             b.last = (n, false);
         }
         // DialogueBox reads the group's own (empty) animation, not the box sprite's.
@@ -830,7 +929,7 @@ fn box_native(interp: &mut Interp, ctx: &mut Ctx, name: &str, a: Vec<Value>) -> 
         }
         "setAnimationOffsets" => {
             if let Some(b) = conv(ctx).and_then(|c| c.dbox.as_mut()) {
-                b.sprite.set_anim_offsets(&a0.to_string(), arg(&a, 1).f() as f32, arg(&a, 2).f() as f32);
+                b.offs.by_anim.insert(a0.to_string(), [arg(&a, 1).f() as f32, arg(&a, 2).f() as f32]);
             }
         }
         "kill" | "revive" | "loadSpritesheet" | "loadAnimations" | "loadText" => {}
@@ -853,6 +952,12 @@ fn speaker_native(ctx: &mut Ctx, name: &str, a: Vec<Value>) -> Result<Option<Val
                 }
             }
             s.sprite.play(&n, arg(&a, 1).truthy(), false);
+            let d = s.offs.apply(&n);
+            s.sprite.x += d[0];
+            s.sprite.y += d[1];
+        }
+        "setAnimationOffsets" => {
+            s.offs.by_anim.insert(arg(&a, 0).to_string(), [arg(&a, 1).f() as f32, arg(&a, 2).f() as f32]);
         }
         "getCurrentAnimation" => return Ok(Some(Value::str(s.sprite.current()))),
         "hasAnimation" => return Ok(Some(Value::Bool(s.sprite.has_anim(&arg(&a, 0).to_string())))),

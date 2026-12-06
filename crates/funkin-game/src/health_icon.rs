@@ -32,6 +32,15 @@ struct Sheet {
 const LOOPS: [&str; 3] = ["idle", "winning", "losing"];
 const TRANSITIONS: [&str; 4] = ["toWinning", "toLosing", "fromWinning", "fromLosing"];
 
+/// Whose icon bop: the base game's tween, or another engine's beat pop that
+/// eases back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EngineBop {
+    Base,
+    Psych,
+    Forever,
+}
+
 pub struct HealthIcon {
     tex: TexId,
     /// Frame size in the legacy grid (150, or 32 for pixel icons).
@@ -231,13 +240,80 @@ impl HealthIcon {
         })
     }
 
-    fn base_width(&self) -> f32 {
+    /// A script's `icon.frames = Paths.getSparrowAtlas(key)` and
+    /// `animation.addByPrefix(name, prefix, ...)`: an animated icon from those
+    /// frames. Names other than HealthIcon's own (idle, winning, losing and the
+    /// transitions) are left out. Keeps the old icon's size, flip and offsets.
+    pub fn from_sparrow(&self, gfx: &mut Gfx, base: &std::path::Path, anims: &[(String, String)]) -> Option<Self> {
+        let atlas = crate::gfx::atlas::Atlas::load_filtered(gfx, base, true).map_err(|e| log::warn!("health icon frames: {e}")).ok()?;
+        let mut map: std::collections::HashMap<&'static str, Anim> = std::collections::HashMap::new();
+        for (name, prefix) in anims {
+            if let Some(n) = LOOPS.iter().chain(TRANSITIONS.iter()).find(|n| **n == name.as_str()) {
+                let a = atlas.prefix(prefix);
+                if !a.frames.is_empty() {
+                    map.insert(n, a);
+                }
+            }
+        }
+        let first = map.get("idle").or_else(|| map.values().next()).and_then(|a| a.frames.first()).map(|&i| &atlas.frames[i])?;
+        let (fw, fh) = (first.frame_w, first.frame_h);
+        let frames = if map.contains_key("winning") { 3 } else { 2 };
+        Some(Self {
+            tex: atlas.texture,
+            frame: fw,
+            frame_h: fh,
+            sheet: Some(Sheet { atlas, anims: map, cur: "idle", t: 0.0 }),
+            frames,
+            cols: 1,
+            size: self.size,
+            flip: self.flip,
+            offset: self.offset,
+            should_bop: self.should_bop,
+            player: self.player,
+            width: if fw > fh { ICON_SIZE * self.size } else { (ICON_SIZE * self.size * fw / fh).floor() },
+            bop: None,
+            bop_every: self.bop_every,
+            bop_angle: self.bop_angle,
+            angle: 0.0,
+            state: State::Idle,
+            color: self.color,
+        })
+    }
+
+    /// `getCurrentAnimation()`: the face showing.
+    pub fn face(&self) -> &'static str {
+        match &self.sheet {
+            Some(sh) => sh.cur,
+            None => Self::loop_name(self.state),
+        }
+    }
+
+    /// `offset.x / y` set by a script.
+    pub fn set_offset(&mut self, o: [f32; 2]) {
+        self.offset = o;
+    }
+
+    /// The width at rest (between bops).
+    pub fn base_width(&self) -> f32 {
         ICON_SIZE * self.size
     }
 
     /// `onStepHit`: bop every beat.
     /// `bop_scale`: `HealthIcon.BOP_SCALE` (a script may change it).
-    pub fn on_step(&mut self, step: i64, step_ms: f64, bop_scale: Option<f32>) {
+    /// `engine`: another engine's bop instead, on every beat.
+    pub fn on_step(&mut self, step: i64, step_ms: f64, bop_scale: Option<f32>, engine: EngineBop) {
+        if engine != EngineBop::Base {
+            if step.rem_euclid(4) == 0 {
+                self.width = match engine {
+                    // Psych Engine `beatHit`: scale 1.2.
+                    EngineBop::Psych => (self.base_width() * 1.2).floor(),
+                    // Forever Engine `beatHit`: `setGraphicSize(width + 30)`.
+                    _ => (self.width + 30.0).floor(),
+                };
+                self.bop = None;
+            }
+            return;
+        }
         if self.bop_every == 0 || !self.should_bop || step.rem_euclid(self.bop_every) != 0 {
             return;
         }
@@ -249,7 +325,13 @@ impl HealthIcon {
 
     /// `update` / `updateHealthIcon`: tween the bop and pick the face.
     /// `auto_update` off (a script's `autoUpdate = false`): the face stays as set.
-    pub fn update(&mut self, dt: f32, health: f64, auto_update: bool) {
+    pub fn update(&mut self, dt: f32, health: f64, auto_update: bool, engine: EngineBop) {
+        if engine != EngineBop::Base && dt > 0.0 {
+            // Psych `updateIconsScale`: lerp(1, scale, exp(-elapsed * 9));
+            // Forever: lerp(1, scale, 1 - 0.15 * 60 / fps) a frame, the same rate.
+            let base = self.base_width();
+            self.width = base + (self.width - base) * (-dt * 9.0).exp();
+        }
         // MathUtil.smoothLerpPrecision(angle, 0, elapsed, HEALTH_ICON_ANGLE_HALF_LIFE).
         if self.bop_every != 0 && self.angle != 0.0 && dt > 0.0 {
             self.angle *= 0.01f32.powf(dt / 0.512);
@@ -321,6 +403,17 @@ impl HealthIcon {
     /// Where `updatePosition` puts the icon on a bar whose fill area is at
     /// `(bar_x, bar_y)`, `bar_w` wide, showing `value` (0..2, `healthLerp`):
     /// (x, y, width, height).
+    /// Psych Engine's `updateIconsPosition`: from the bar's centre (where the
+    /// two colours meet), `iconP1` 26 px in and growing right, `iconP2` 52 px
+    /// out and growing both ways; both 75 px above the bar's top.
+    pub fn place_psych(&self, bar_x: f32, bar_top: f32, bar_w: f32, value: f64) -> [f32; 4] {
+        let scale = self.width / self.frame;
+        let (w, h) = (self.width, self.frame_h * scale);
+        let centre = bar_x + bar_w * ((1.0 - value / 2.0) as f32);
+        let x = if self.player { centre + (w - ICON_SIZE * self.size) / 2.0 - 26.0 } else { centre - w / 2.0 - 52.0 };
+        [x - self.offset[0], bar_top - 75.0 - self.offset[1], w, h]
+    }
+
     pub fn place(&self, bar_x: f32, bar_y: f32, bar_w: f32, value: f64) -> [f32; 4] {
         let scale = self.width / self.frame;
         let (w, h) = (self.width, self.frame_h * scale);
@@ -340,10 +433,30 @@ impl HealthIcon {
         self.set_state(s);
     }
 
+    /// The drawn size (width, height).
+    pub fn size(&self) -> (f32, f32) {
+        (self.width, self.frame_h * self.width / self.frame.max(1.0))
+    }
+
+    /// `size.set(s, s)` + `snapToTargetSize()`.
+    pub fn snap_size(&mut self, s: f32) {
+        self.size = s;
+        self.width = if self.frame >= self.frame_h { ICON_SIZE * s } else { (ICON_SIZE * s * self.frame / self.frame_h).floor() };
+    }
+
     /// Draw with the top-left at (x, y); `flip` overrides the character's.
     pub fn draw_at(&self, gfx: &mut Gfx, x: f32, y: f32, alpha: f32, flip: Option<bool>) {
-        let scale = self.width / self.frame;
-        let (w, h) = (self.width, self.frame_h * scale);
+        self.draw_inner(gfx, x, y, alpha, flip, 1.0);
+    }
+
+    /// [`Self::draw_at`] at `mul` times its size, from the top-left corner.
+    pub fn draw_scaled(&self, gfx: &mut Gfx, x: f32, y: f32, mul: f32, flip: Option<bool>) {
+        self.draw_inner(gfx, x, y, 1.0, flip, mul);
+    }
+
+    fn draw_inner(&self, gfx: &mut Gfx, x: f32, y: f32, alpha: f32, flip: Option<bool>, mul: f32) {
+        let scale = self.width * mul / self.frame;
+        let (w, h) = (self.width * mul, self.frame_h * scale);
         // `angle` turns the sprite about its centre.
         let spin = |m: Affine| -> Affine {
             if self.angle == 0.0 {

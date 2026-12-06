@@ -25,6 +25,9 @@ struct Album {
     art: TexId,
     title: Option<(Atlas, Anim, Anim)>,
     offsets: [f32; 2],
+    /// `albumOSTName`, and whether the album comes with the game (not a mod).
+    ost_name: Option<String>,
+    base: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -122,7 +125,8 @@ impl AlbumRoll {
             (a, idle, switch)
         });
         let off = |i: usize| v.get("albumTitleOffsets").and_then(|o| o.get(i)).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32;
-        Some(Album { art, title, offsets: [off(0), off(1)] })
+        let ost_name = v.get("albumOSTName").and_then(|x| x.as_str()).map(str::to_owned);
+        Some(Album { art, title, offsets: [off(0), off(1)], ost_name, base: funkin_core::vfs::from_mod(&path).is_none() })
     }
 
     /// `set_albumId` / `updateAlbum`.
@@ -149,6 +153,16 @@ impl AlbumRoll {
 
     pub fn album_id(&self) -> Option<&str> {
         self.album_id.as_deref()
+    }
+
+    /// `getOSTNameOverride() ?? ''`: the album's OST name, else `default` for
+    /// no album or one that comes with the game, else nothing.
+    pub fn ost_name(&self, default: &str) -> String {
+        let Some(id) = &self.album_id else { return default.to_owned() };
+        match self.albums.get(id) {
+            Some(Some(a)) => a.ost_name.clone().unwrap_or_else(|| if a.base { default.to_owned() } else { String::new() }),
+            _ => String::new(),
+        }
     }
 
     pub fn play_intro(&mut self) {

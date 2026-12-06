@@ -25,7 +25,10 @@ Installing a mod
 
 Turning mods on and off, and load order
 ---------------------------------------
-On the main menu, press TAB to open the mods menu.
+The launcher, which opens before the game, lists your mods: click a switch
+to turn a mod on or off and use the arrows to change the load order.
+
+In the game, on the main menu, press TAB to open the mods menu.
 
   - Up / Down (or the mouse)  pick a mod
   - SPACE (or the switch)     turn it on or off
@@ -55,7 +58,11 @@ variable RUST_LOG=warn and read the warnings.
 What doesn't
 ------------
   - Psych Engine mods (they have a pack.json instead of _polymod_meta.json)
-    are listed in the menu but can't be loaded.
+    can't run as they are. Convert one instead: in the mods menu, select it
+    and press C. That makes a new V-Slice mod next to it, "<Mod> (V-Slice)",
+    with its songs, characters, stages, story weeks and menu art. Scripts,
+    custom events and custom note types aren't converted; the new mod's
+    conversion-report.txt lists what was left out.
   - Mods that need a newer or older game than V-Slice may misbehave.
   - Mods that replace the game's code (.hx source mods compiled into a
     custom Funkin.exe) can't work; only scripted mods can.
@@ -64,3 +71,4 @@ For testing
 -----------
 RUSTED_MIC_MODS=FolderA,FolderB  loads only those folders (in that order) and
 ignores the menu. RUSTED_MIC_MODS=none loads no mods.
+RUSTED_MIC_MODS_DIR=<path>       reads mods from another folder.

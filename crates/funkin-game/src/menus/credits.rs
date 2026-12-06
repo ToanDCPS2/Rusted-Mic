@@ -7,7 +7,7 @@
 //! (the same format, so mods can replace it), and falls back to
 //! `CreditsDataHandler.getFallback()`.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use winit::keyboard::KeyCode;
 
 use crate::assets::Assets;
@@ -24,12 +24,12 @@ const HEADER_FONT_SIZE: f32 = 32.0;
 const SCROLL_BASE_SPEED: f32 = 100.0;
 const SCROLL_FAST_SPEED: f32 = SCROLL_BASE_SPEED * 4.0;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct CreditsData {
     entries: Vec<Role>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Role {
     header: Option<String>,
@@ -40,7 +40,7 @@ struct Role {
     append_backers: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Member {
     line: String,
 }
@@ -144,13 +144,22 @@ fn wrap(gfx: &mut Gfx, font: &TtfFont, text: &str, size: f32, width: f32) -> Vec
     out
 }
 
+/// `CreditsDataHandler.CREDITS_DATA` as JSON: `data/credits.json`, or the fallback.
+pub fn credits_json(assets: &Assets) -> serde_json::Value {
+    let path = assets.root().join("data").join("credits.json");
+    let data = funkin_core::vfs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<CreditsData>(&s).map_err(|e| log::warn!("credits.json: {e}")).ok())
+        .unwrap_or_else(fallback);
+    serde_json::to_value(&data).unwrap_or_default()
+}
+
 impl Credits {
     pub fn new(gfx: &mut Gfx, assets: &Assets, vcr: Option<&TtfFont>) -> Self {
-        let path = assets.root().join("data").join("credits.json");
-        let data = funkin_core::vfs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<CreditsData>(&s).map_err(|e| log::warn!("credits.json: {e}")).ok())
-            .unwrap_or_else(fallback);
+        // Scripts may have changed `CREDITS_DATA` (modules adding their own roles).
+        let data = crate::scripting::scripted_credits()
+            .and_then(|j| serde_json::from_value::<CreditsData>(j).map_err(|e| log::warn!("scripted credits: {e}")).ok())
+            .unwrap_or_else(|| serde_json::from_value(credits_json(assets)).unwrap_or_else(|_| fallback()));
         let regular = system_font(false);
         let bold = system_font(true);
 

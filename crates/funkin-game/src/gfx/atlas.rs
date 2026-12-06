@@ -28,6 +28,14 @@ pub struct Atlas {
     pub frames: Vec<Frame>,
 }
 
+/// `base` + `.ext`: a dotted name (`the_thing2.0`) keeps its dot.
+pub fn with_ext(base: &Path, ext: &str) -> std::path::PathBuf {
+    let mut s = base.as_os_str().to_owned();
+    s.push(".");
+    s.push(ext);
+    s.into()
+}
+
 impl Atlas {
     /// Load `<path>.png` + `<path>.xml`.
     pub fn load(gfx: &mut Gfx, base: &Path) -> Result<Self, String> {
@@ -35,18 +43,18 @@ impl Atlas {
     }
 
     pub fn load_filtered(gfx: &mut Gfx, base: &Path, smooth: bool) -> Result<Self, String> {
-        let xml_path = base.with_extension("xml");
-        let txt_path = base.with_extension("txt");
+        let xml_path = with_ext(base, "xml");
+        let txt_path = with_ext(base, "txt");
         if !funkin_core::vfs::exists(&xml_path) && funkin_core::vfs::exists(&txt_path) {
             let text = funkin_core::vfs::read_to_string(&txt_path).map_err(|e| format!("{}: {e}", txt_path.display()))?;
             let frames = parse_packer(&text);
             if frames.is_empty() {
                 return Err(format!("{}: no frames", txt_path.display()));
             }
-            let texture = gfx.load_texture_filtered(&base.with_extension("png"), smooth)?;
+            let texture = gfx.load_texture_filtered(&with_ext(base, "png"), smooth)?;
             return Ok(Self { texture, frames });
         }
-        let texture = gfx.load_texture_filtered(&base.with_extension("png"), smooth)?;
+        let texture = gfx.load_texture_filtered(&with_ext(base, "png"), smooth)?;
         let text = funkin_core::vfs::read_to_string(&xml_path)
             .map_err(|e| format!("{}: {e}", xml_path.display()))?;
         let frames = parse_sparrow(&text);
@@ -110,6 +118,11 @@ impl Atlas {
     /// Draw a frame through `m`, which maps the frame's untrimmed local space
     /// (`0..frame_w`, `0..frame_h`) to the canvas. `flip_x` mirrors within `frame_w`.
     pub fn draw_xf(&self, gfx: &mut Gfx, frame: usize, m: &Affine, flip_x: bool, color: Color) {
+        self.draw_xfy(gfx, frame, m, flip_x, false, color);
+    }
+
+    /// [`Self::draw_xf`], also flipped vertically within the frame (`flipY`).
+    pub fn draw_xfy(&self, gfx: &mut Gfx, frame: usize, m: &Affine, flip_x: bool, flip_y: bool, color: Color) {
         let f = &self.frames[frame];
         let (x0, y0) = (-f.frame_x, -f.frame_y);
         let (x1, y1) = (x0 + f.w, y0 + f.h);
@@ -119,7 +132,27 @@ impl Atlas {
                 c[0] = f.frame_w - c[0];
             }
         }
+        if flip_y {
+            for c in &mut corners {
+                c[1] = f.frame_h - c[1];
+            }
+        }
         draw_region(gfx, self.texture, f, corners.map(|c| m.apply(c)), color);
+    }
+
+    /// Draw a frame centred on `(cx, cy)`, scaled by `(sx, sy)` and turned
+    /// `angle` degrees about its centre.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_centered_xf(&self, gfx: &mut Gfx, frame: usize, cx: f32, cy: f32, sx: f32, sy: f32, angle: f32, color: Color) {
+        if angle == 0.0 && sx == sy {
+            return self.draw_centered(gfx, frame, cx, cy, sx, color);
+        }
+        let f = &self.frames[frame];
+        let m = Affine::translate(cx, cy)
+            .then(&Affine::rotate_deg(angle))
+            .then(&Affine::scale(sx, sy))
+            .then(&Affine::translate(-f.frame_w / 2.0, -f.frame_h / 2.0));
+        self.draw_xf(gfx, frame, &m, false, color);
     }
 
     /// Draw a frame centred on `(cx, cy)`.
@@ -160,7 +193,7 @@ pub fn draw_region(gfx: &mut Gfx, texture: TexId, f: &Frame, dst: [[f32; 2]; 4],
 /// Lenient Sparrow parser. Official atlases contain attribute values that a
 /// strict XML parser rejects (e.g. `name="<0000"` in `alphabet.xml`), which
 /// Haxe's parser accepts, so this scans `<SubTexture .../>` tags directly.
-fn parse_sparrow(text: &str) -> Vec<Frame> {
+pub(crate) fn parse_sparrow(text: &str) -> Vec<Frame> {
     let mut frames = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find("<SubTexture") {
@@ -208,7 +241,7 @@ fn parse_sparrow(text: &str) -> Vec<Frame> {
 }
 
 /// `FlxAtlasFrames.fromSpriteSheetPacker`: `name = x y width height` per line.
-fn parse_packer(text: &str) -> Vec<Frame> {
+pub(crate) fn parse_packer(text: &str) -> Vec<Frame> {
     text.lines()
         .filter_map(|line| {
             let (name, rect) = line.split_once('=')?;

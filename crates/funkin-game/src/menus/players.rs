@@ -29,11 +29,44 @@ pub struct PlayerData {
 #[serde(rename_all = "camelCase", default)]
 pub struct DjData {
     pub asset_path: String,
+    /// A script class extending one of the freeplay DJ classes.
+    pub script_class: String,
     pub text1: Option<String>,
     pub text2: Option<String>,
     pub text3: Option<String>,
     pub char_select: Option<DjCharSelect>,
+    pub fist_pump: Option<DjFistPump>,
     pub animations: Vec<DjAnim>,
+}
+
+/// `fistPump`: where the fist pump's intro loops and where its loop starts
+/// (`-1` end frames play to the end).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DjFistPump {
+    pub intro_start_frame: i32,
+    pub intro_end_frame: i32,
+    pub loop_start_frame: i32,
+    pub loop_end_frame: i32,
+    pub intro_bad_start_frame: i32,
+    pub intro_bad_end_frame: i32,
+    pub loop_bad_start_frame: i32,
+    pub loop_bad_end_frame: i32,
+}
+
+impl Default for DjFistPump {
+    fn default() -> Self {
+        Self {
+            intro_start_frame: 0,
+            intro_end_frame: 0,
+            loop_start_frame: 0,
+            loop_end_frame: -1,
+            intro_bad_start_frame: 0,
+            intro_bad_end_frame: 0,
+            loop_bad_start_frame: 0,
+            loop_bad_end_frame: -1,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -148,9 +181,8 @@ impl Players {
         p.owned_chars.iter().any(|c| c == stage_char) || (p.show_unowned_chars && !self.owner.contains_key(stage_char))
     }
 
-    /// `countUnlockedCharacters`. There is no save data yet, so every
-    /// character marked `unlocked` counts (Pico's script would also want
-    /// Weekend 1 beaten).
+    /// `countUnlockedCharacters` (`unlocked` comes from the data, or the
+    /// character's script's `isUnlocked()` once the app has asked it).
     pub fn unlocked_count(&self) -> usize {
         self.list.iter().filter(|p| p.unlocked).count()
     }

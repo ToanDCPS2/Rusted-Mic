@@ -23,6 +23,8 @@ const RINGTONE_BPM: f64 = 160.0;
 const ATTRACT_DELAY: f32 = 37.5;
 /// `moveToAttract`: music fade out and camera fade to black.
 const ATTRACT_FADE: f32 = 2.0;
+/// Then the title's wipe out (unseen, over the black) before `AttractState`.
+const TRANS_OUT: f32 = 0.7;
 /// `AttractState.HOLD_TIME`: hold any key this long to skip the video.
 const HOLD_TIME: f32 = 1.5;
 /// `AttractState.VIDEO_PATHS`, played in turn.
@@ -48,6 +50,8 @@ struct Attract {
     hold: f32,
     pie: Option<TexId>,
     pie_amount: f32,
+    /// Ended or skipped: black under the wipe out.
+    done: bool,
 }
 
 enum Newgrounds {
@@ -88,6 +92,8 @@ pub struct Title {
     /// When `moveToAttract` began fading.
     attract_fade: Option<f32>,
     attract: Option<Attract>,
+    /// The attract video just opened: its state's wipe in.
+    wipe_in: bool,
     /// Keys held down (`FlxG.keys.pressed.ANY`), for skipping the video.
     keys_down: HashSet<KeyCode>,
 }
@@ -177,11 +183,17 @@ impl Title {
             attract_started: false,
             attract_fade: None,
             attract: None,
+            wipe_in: false,
             keys_down: HashSet::new(),
         })
     }
 
     /// Still waiting to start the intro (no music yet).
+    /// Whether the attract video just opened (and wants its wipe in).
+    pub fn take_wipe_in(&mut self) -> bool {
+        std::mem::take(&mut self.wipe_in)
+    }
+
     pub fn delayed(&self) -> bool {
         self.intro_delay > 0.0
     }
@@ -301,13 +313,14 @@ impl Title {
             return Self::update_attract(a, dt, gfx, audio, &self.keys_down);
         }
         if let Some(at) = self.attract_fade {
-            if self.time - at >= ATTRACT_FADE {
+            if self.time - at >= ATTRACT_FADE + TRANS_OUT {
                 self.attract_fade = None;
+                self.wipe_in = true;
                 music.stop(audio);
                 let i = NEXT_VIDEO.fetch_add(1, Ordering::Relaxed) % ATTRACT_VIDEOS.len();
                 let path = assets.root.join("videos").join("videos").join(format!("{}.mp4", ATTRACT_VIDEOS[i]));
                 match funkin_core::vfs::read(&path).map_err(|e| e.to_string()).and_then(Video::open) {
-                    Ok(video) => self.attract = Some(Attract { video, hold: 0.0, pie: None, pie_amount: -1.0 }),
+                    Ok(video) => self.attract = Some(Attract { video, hold: 0.0, pie: None, pie_amount: -1.0, done: false }),
                     Err(e) => {
                         log::warn!("attract video {}: {e}", path.display());
                         return MenuAction::ToTitleNow;
@@ -391,9 +404,14 @@ impl Title {
                 None => a.pie = Some(gfx.upload_rgba(PIE_SIZE, PIE_SIZE, &rgba)),
             }
         }
+        if a.done {
+            return MenuAction::None;
+        }
         if ended || amount >= 1.0 {
+            // `onAttractEnd`: the video goes, then this state's wipe out.
             a.video.stop(audio);
-            return MenuAction::ToTitleNow;
+            a.done = true;
+            return MenuAction::ToTitle;
         }
         MenuAction::None
     }
@@ -427,6 +445,9 @@ impl Title {
     pub fn draw(&self, gfx: &mut Gfx, fonts: &Fonts) {
         gfx.begin([0.0, 0.0, 0.0, 1.0]);
         if let Some(a) = &self.attract {
+            if a.done {
+                return;
+            }
             a.video.draw(gfx);
             if let Some(t) = a.pie {
                 // FlxRadialGauge at (width - 1.5w, height - 1.5h), scaled 1..1.3 about its centre.

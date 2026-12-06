@@ -86,6 +86,8 @@ struct Batch {
     end: u32,
     /// Index into this frame's shader uses ([`Gfx::set_shader`]).
     shader: Option<u32>,
+    /// Sampled nearest-neighbour (antialiasing off when it was queued).
+    nearest: bool,
 }
 
 /// Handle to a loaded texture.
@@ -108,6 +110,8 @@ struct GpuTexture {
     /// smooth textures.
     nearest_group: Option<wgpu::BindGroup>,
     view: wgpu::TextureView,
+    /// The texture itself, when its pixels can be written later ([`Gfx::write_rgba`]).
+    writable: Option<wgpu::Texture>,
     width: u32,
     height: u32,
     /// The song scope that loaded it (0 = kept for the whole run).
@@ -119,6 +123,21 @@ pub type Color = [f32; 4];
 pub const WHITE: Color = [1.0, 1.0, 1.0, 1.0];
 
 /// Solid `color` in the shape of the texture's alpha (text recolouring).
+/// VSync Off's present modes, best first. Direct3D 12: Immediate (tearing
+/// allowed), because a borderless fullscreen window gets the screen to itself
+/// and Mailbox there holds each frame for the next refresh (~2 frames per
+/// refresh, 480 FPS at 240 Hz). Windowed, the compositor never tears either
+/// way. Elsewhere Mailbox first: Immediate flickers in a window with Vulkan on
+/// some drivers (AMD).
+fn uncapped_modes(backend: wgpu::Backend) -> [wgpu::PresentMode; 2] {
+    use wgpu::PresentMode as P;
+    if backend == wgpu::Backend::Dx12 {
+        [P::Immediate, P::Mailbox]
+    } else {
+        [P::Mailbox, P::Immediate]
+    }
+}
+
 pub fn fill(c: Color) -> Color {
     [c[0], c[1], c[2], c[3] + 2.0]
 }
@@ -202,6 +221,8 @@ pub struct Gfx {
     cache: HashMap<(PathBuf, bool), TexId>,
     transform: Affine,
     present_modes: Vec<wgpu::PresentMode>,
+    /// The graphics API in use (which present mode suits VSync Off).
+    backend: wgpu::Backend,
     /// Read the next presented frame back (screenshots).
     capture: bool,
     captured: Option<(u32, u32, Vec<u8>)>,
@@ -218,9 +239,31 @@ pub struct Gfx {
     pub alpha_mul: f32,
     /// Added to every colour drawn (`colorTransform` offsets, 0..1 per channel).
     pub color_offset: [f32; 4],
-    /// This frame's camera filters: the batch count when [`Gfx::post_filters`]
-    /// was called (earlier batches get them) and the shader uses, in order.
-    post: Option<(usize, Vec<shader::FrameDraw>)>,
+    /// This frame's camera filters, in the order they were asked for.
+    posts: Vec<Post>,
+    /// Where [`Gfx::begin_layer`] started a layer (a batch index).
+    layer_start: Option<usize>,
+    /// Batches never merge across this index (a filter boundary).
+    no_merge_at: usize,
+}
+
+/// One filter pass over the frame: the shader uses (in order) run on either
+/// everything drawn so far, or (`layer`) only the batches since that index,
+/// which are then laid over what was drawn before them (a camera of its own,
+/// such as camHUD with `filters`).
+struct Post {
+    layer: Option<usize>,
+    end: usize,
+    draws: Vec<shader::FrameDraw>,
+}
+
+/// A step of [`Gfx::present`]'s off-screen work.
+enum PostOp {
+    /// Draw batches `range` into target `target` (clearing it first unless `load`;
+    /// `clear_alpha` 0 makes a transparent layer).
+    Draw { target: usize, load: bool, clear_alpha: f64, range: std::ops::Range<usize> },
+    /// Run filter `j` of post `p` from target `src` into `dst` (over it when `load`).
+    Filter { src: usize, dst: usize, load: bool, p: usize, j: usize },
 }
 
 const SHADER: &str = r#"
@@ -274,22 +317,40 @@ pub enum Blend {
     Multiply,
     /// `BlendMode.SCREEN` (as OpenFL draws it).
     Screen,
+    /// `BlendMode.SUBTRACT`: the destination minus the source.
+    Subtract,
 }
 
 impl Gfx {
     pub fn new(window: Arc<Window>) -> Result<Self, String> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let surface = instance
-            .create_surface(window.clone())
-            .map_err(|e| e.to_string())?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("no GPU adapter: {e}"))?;
+        let open = |backends: Option<wgpu::Backends>| -> Result<_, String> {
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+            if let Some(b) = backends {
+                desc.backends = b;
+            }
+            let instance = wgpu::Instance::new(desc);
+            let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                ..Default::default()
+            }))
+            .map_err(|e| format!("no GPU adapter: {e}"))?;
+            Ok((instance, surface, adapter))
+        };
+        // Windows: Direct3D 12 first. Its windowed swapchain has Mailbox (no
+        // vsync, no tearing); Vulkan there often has only Immediate, which
+        // flickers in a window on some drivers (AMD). `WGPU_BACKEND` overrides.
+        let preferred = if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() { Some(wgpu::Backends::DX12) } else { None };
+        let (_instance, surface, adapter) = match preferred.map(|b| open(Some(b))) {
+            Some(Ok(r)) => r,
+            Some(Err(e)) => {
+                log::warn!("Direct3D 12: {e}; trying the other backends");
+                open(None)?
+            }
+            None => open(None)?,
+        };
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
                 .map_err(|e| e.to_string())?;
@@ -300,9 +361,10 @@ impl Gfx {
             .ok_or("surface not supported by adapter")?;
         // Blend in gamma space like Flixel/OpenFL: use a non-sRGB swapchain format.
         config.format = config.format.remove_srgb_suffix();
-        // Lowest-latency mode available: Mailbox (no tearing) → Immediate → Fifo.
+        // Lowest-latency mode available (see `uncapped_modes`), else Fifo.
         let caps = surface.get_capabilities(&adapter);
-        config.present_mode = [wgpu::PresentMode::Mailbox, wgpu::PresentMode::Immediate]
+        let backend = adapter.get_info().backend;
+        config.present_mode = uncapped_modes(backend)
             .into_iter()
             .find(|m| caps.present_modes.contains(m))
             .unwrap_or(wgpu::PresentMode::Fifo);
@@ -311,6 +373,8 @@ impl Gfx {
             config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
         let present_modes = caps.present_modes.clone();
+        let info = adapter.get_info();
+        log::info!("gpu: {} ({:?}, {:?}); present modes {:?}", info.name, info.backend, info.device_type, present_modes);
         surface.configure(&device, &config);
 
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -381,6 +445,13 @@ impl Gfx {
             make("fs_premul", wgpu::BlendState { color: comp(F::Dst, F::OneMinusSrcAlpha), alpha: comp(F::Zero, F::One) }),
             // OpenFL's SCREEN: blendFunc(ONE, ONE_MINUS_SRC_COLOR) on premultiplied colour.
             make("fs_premul", wgpu::BlendState { color: comp(F::One, F::OneMinusSrc), alpha: comp(F::One, F::OneMinusSrcAlpha) }),
+            make(
+                "fs",
+                wgpu::BlendState {
+                    color: wgpu::BlendComponent { src_factor: F::SrcAlpha, dst_factor: F::One, operation: wgpu::BlendOperation::ReverseSubtract },
+                    alpha: comp(F::Zero, F::One),
+                },
+            ),
         ];
         let mask_pipelines = [
             make_with("fs_mask", wgpu::BlendState::REPLACE, wgpu::StencilOperation::IncrementClamp, wgpu::ColorWrites::empty()),
@@ -411,7 +482,9 @@ impl Gfx {
             frame_draws: Vec::new(),
             cur_shader: None,
             post_targets: Vec::new(),
-            post: None,
+            posts: Vec::new(),
+            layer_start: None,
+            no_merge_at: usize::MAX,
             alpha_mul: 1.0,
             color_offset: [0.0; 4],
             window,
@@ -442,6 +515,7 @@ impl Gfx {
             cache: HashMap::new(),
             transform: Affine::IDENTITY,
             present_modes,
+            backend,
             capture: false,
             captured: None,
         };
@@ -462,14 +536,22 @@ impl Gfx {
     pub fn set_vsync(&mut self, mode: crate::settings::VSync) {
         use crate::settings::VSync;
         use wgpu::PresentMode as P;
+        let off = uncapped_modes(self.backend);
         let wanted: &[P] = match mode {
-            VSync::Off => &[P::Mailbox, P::Immediate],
+            VSync::Off => &off,
             VSync::On => &[P::Fifo],
             VSync::Adaptive => &[P::FifoRelaxed, P::Fifo],
         };
         let m = wanted.iter().copied().find(|m| self.present_modes.contains(m)).unwrap_or(P::Fifo);
-        if self.config.present_mode != m {
+        // Uncapped, let the CPU queue one frame ahead of the GPU: waiting for the
+        // GPU to finish every frame before starting the next costs ~12% at menu
+        // frame rates. Uncapped frames reach the screen as soon as they're done,
+        // so the latency added is under a frame. Synced modes keep 1 frame
+        // (lowest input lag).
+        let latency = if mode == VSync::Off { 2 } else { 1 };
+        if self.config.present_mode != m || self.config.desired_maximum_frame_latency != latency {
             self.config.present_mode = m;
+            self.config.desired_maximum_frame_latency = latency;
             self.surface.configure(&self.device, &self.config);
         }
     }
@@ -508,6 +590,28 @@ impl Gfx {
     }
 
     fn upload_rgba_filtered(&mut self, width: u32, height: u32, rgba: &[u8], smooth: bool) -> TexId {
+        self.upload_rgba_with(width, height, rgba, smooth, false)
+    }
+
+    /// A transparent texture whose pixels are filled in later, a region at a
+    /// time ([`Gfx::write_rgba`]): a glyph atlas page. It's kept for the whole run.
+    pub fn new_writable(&mut self, width: u32, height: u32) -> TexId {
+        let clear = vec![0u8; (width * height * 4) as usize];
+        self.with_scope(0, |g| g.upload_rgba_with(width, height, &clear, true, true))
+    }
+
+    /// Write `rgba` (`w`×`h`) at `(x, y)` in a texture from [`Gfx::new_writable`].
+    pub fn write_rgba(&mut self, tex: TexId, x: u32, y: u32, w: u32, h: u32, rgba: &[u8]) {
+        let Some(t) = self.textures.get(tex.0).and_then(Option::as_ref).and_then(|t| t.writable.as_ref()) else { return };
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: t, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+            rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+    }
+
+    fn upload_rgba_with(&mut self, width: u32, height: u32, rgba: &[u8], smooth: bool, writable: bool) -> TexId {
         let size = wgpu::Extent3d {
             width,
             height,
@@ -522,7 +626,7 @@ impl Gfx {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: if writable { wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST } else { wgpu::TextureUsages::TEXTURE_BINDING },
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
@@ -541,7 +645,8 @@ impl Gfx {
         };
         let bind_group = group(if smooth { &self.sampler } else { &self.nearest });
         let nearest_group = smooth.then(|| group(&self.nearest));
-        let t = Some(GpuTexture { bind_group, nearest_group, view, width, height, scope: self.scope });
+        let writable = writable.then_some(texture);
+        let t = Some(GpuTexture { bind_group, nearest_group, view, writable, width, height, scope: self.scope });
         match self.free.pop() {
             Some(i) => {
                 self.textures[i] = t;
@@ -573,6 +678,11 @@ impl Gfx {
         let t = self.upload_rgba_filtered(w, h, &img, smooth);
         self.cache.insert(key, t);
         Ok(t)
+    }
+
+    /// The file a cached texture was loaded from (`graphic.assetsKey`).
+    pub fn texture_path(&self, t: TexId) -> Option<&Path> {
+        self.cache.iter().find(|(_, &v)| v == t).map(|((p, _), _)| p.as_path())
     }
 
     /// Start a scope: textures loaded from now until [`Gfx::end_scope`] belong
@@ -680,10 +790,11 @@ impl Gfx {
         let (blend, mode, level) = (self.blend, self.stencil_mode, self.stencil_level);
         let shader = if mode == StencilMode::Draw { self.cur_shader } else { None };
         // Never merge across the post-effect split.
-        let split = self.post.as_ref().map(|(k, _)| *k == self.batches.len()).unwrap_or(false);
+        let split = self.no_merge_at == self.batches.len();
+        let nearest = !self.antialiasing;
         match self.batches.last_mut() {
-            Some(b) if b.tex == tex && b.blend == blend && b.mode == mode && b.level == level && b.shader == shader && !split => b.end = start + 6,
-            _ => self.batches.push(Batch { tex, blend, mode, level, start, end: start + 6, shader }),
+            Some(b) if b.tex == tex && b.blend == blend && b.mode == mode && b.level == level && b.shader == shader && b.nearest == nearest && !split => b.end = start + 6,
+            _ => self.batches.push(Batch { tex, blend, mode, level, start, end: start + 6, shader, nearest }),
         }
     }
 
@@ -793,7 +904,29 @@ impl Gfx {
             .filter_map(|(id, params)| Some(shader::FrameDraw::new(*id, self.programs.get(id.0)?, params, Default::default())))
             .collect();
         if !draws.is_empty() {
-            self.post = Some((self.batches.len(), draws));
+            self.posts.push(Post { layer: None, end: self.batches.len(), draws });
+            self.no_merge_at = self.batches.len();
+        }
+    }
+
+    /// Start a layer of its own: what is drawn until [`Gfx::end_layer`] gets
+    /// that call's filters before it is laid over the rest.
+    pub fn begin_layer(&mut self) {
+        self.layer_start = Some(self.batches.len());
+        self.no_merge_at = self.batches.len();
+    }
+
+    /// End the layer [`Gfx::begin_layer`] started, filtering it with `chain`
+    /// (an empty chain leaves it as drawn).
+    pub fn end_layer(&mut self, chain: &[(shader::ShaderId, &shader::ShaderParams)]) {
+        let Some(start) = self.layer_start.take() else { return };
+        let draws: Vec<_> = chain
+            .iter()
+            .filter_map(|(id, params)| Some(shader::FrameDraw::new(*id, self.programs.get(id.0)?, params, Default::default())))
+            .collect();
+        if !draws.is_empty() {
+            self.posts.push(Post { layer: Some(start), end: self.batches.len(), draws });
+            self.no_merge_at = self.batches.len();
         }
     }
 
@@ -860,7 +993,7 @@ impl Gfx {
 
     fn draw_batches(&self, pass: &mut wgpu::RenderPass<'_>, batches: &[Batch], groups: &[Option<(usize, wgpu::BindGroup)>]) {
         for (b, g) in batches.iter().zip(groups) {
-            let Batch { tex, blend, mode, level, start, end, .. } = *b;
+            let Batch { tex, blend, mode, level, start, end, nearest, .. } = *b;
             match (mode, g) {
                 (StencilMode::Draw, Some((prog, group))) => {
                     pass.set_pipeline(&self.programs[*prog].pipelines[shader::blend_index(blend)]);
@@ -876,7 +1009,7 @@ impl Gfx {
             // A released texture draws as plain white instead of crashing.
             let t = self.textures.get(tex.0).and_then(Option::as_ref).or(self.textures[self.white.0].as_ref());
             if let Some(t) = t {
-                let g = if self.antialiasing { &t.bind_group } else { t.nearest_group.as_ref().unwrap_or(&t.bind_group) };
+                let g = if !nearest { &t.bind_group } else { t.nearest_group.as_ref().unwrap_or(&t.bind_group) };
                 pass.set_bind_group(0, g, &[]);
             }
             pass.draw(start..end, 0..1);
@@ -885,7 +1018,9 @@ impl Gfx {
 
     /// Submit everything queued this frame.
     pub fn present(&mut self) {
-        let post = self.post.take();
+        let posts = std::mem::take(&mut self.posts);
+        self.layer_start = None;
+        self.no_merge_at = usize::MAX;
         let draws = std::mem::take(&mut self.frame_draws);
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f)
@@ -907,7 +1042,7 @@ impl Gfx {
 
         // A canvas-sized quad for the camera filters.
         let full = self.vertices.len() as u32;
-        if post.is_some() {
+        if !posts.is_empty() {
             let corners = [([0.0, 0.0], [0.0, 0.0]), ([VIEW_W, 0.0], [1.0, 0.0]), ([VIEW_W, VIEW_H], [1.0, 1.0]), ([0.0, VIEW_H], [0.0, 1.0])];
             for i in [0, 1, 2, 0, 2, 3] {
                 let (pos, uv) = corners[i];
@@ -939,12 +1074,43 @@ impl Gfx {
         let view = frame.texture.create_view(&Default::default());
         let mut enc = self.device.create_command_encoder(&Default::default());
         let batches = std::mem::take(&mut self.batches);
-        let split = post.as_ref().map_or(0, |(k, _)| (*k).min(batches.len()));
-        let filters = post.map(|(_, f)| f).unwrap_or_default();
-        if !filters.is_empty() {
-            self.post_target(0, tw, th);
-            if filters.len() > 1 {
-                self.post_target(1, tw, th);
+        let n = batches.len();
+        // Plan the off-screen work: targets 0/1 hold the frame so far, 2/3 a layer.
+        let mut ops = Vec::new();
+        let mut base: Option<usize> = None;
+        let mut drawn = 0;
+        for (p, post) in posts.iter().enumerate() {
+            let end = post.end.clamp(drawn, n);
+            let upto = post.layer.map_or(end, |l| l.clamp(drawn, end));
+            let t = base.unwrap_or(0);
+            ops.push(PostOp::Draw { target: t, load: base.is_some(), clear_alpha: 1.0, range: drawn..upto });
+            base = Some(t);
+            match post.layer {
+                None => {
+                    let mut cur = t;
+                    for j in 0..post.draws.len() {
+                        ops.push(PostOp::Filter { src: cur, dst: 1 - cur, load: false, p, j });
+                        cur = 1 - cur;
+                    }
+                    base = Some(cur);
+                }
+                Some(_) => {
+                    ops.push(PostOp::Draw { target: 2, load: false, clear_alpha: 0.0, range: upto..end });
+                    let mut cur = 2;
+                    for j in 0..post.draws.len() {
+                        let last = j + 1 == post.draws.len();
+                        let dst = if last { t } else { 5 - cur };
+                        ops.push(PostOp::Filter { src: cur, dst, load: last, p, j });
+                        cur = dst;
+                    }
+                }
+            }
+            drawn = end;
+        }
+        let layered = posts.iter().any(|p| p.layer.is_some());
+        if !posts.is_empty() {
+            for i in 0..if layered { 4 } else { 2 } {
+                self.post_target(i, tw, th);
             }
         }
 
@@ -960,9 +1126,15 @@ impl Gfx {
                 Some([push_uniforms(&mut ubytes, &d.builtin(t.width as f32, t.height as f32)), push_uniforms(&mut ubytes, &d.user)])
             })
             .collect();
-        let filter_offs: Vec<[u64; 2]> = filters
+        let filter_offs: Vec<Option<[u64; 2]>> = ops
             .iter()
-            .map(|d| [push_uniforms(&mut ubytes, &d.builtin(tw as f32, th as f32)), push_uniforms(&mut ubytes, &d.user)])
+            .map(|op| match op {
+                PostOp::Filter { p, j, .. } => {
+                    let d = &posts[*p].draws[*j];
+                    Some([push_uniforms(&mut ubytes, &d.builtin(tw as f32, th as f32)), push_uniforms(&mut ubytes, &d.user)])
+                }
+                PostOp::Draw { .. } => None,
+            })
             .collect();
         let ubuf = (!ubytes.is_empty()).then(|| {
             self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -979,22 +1151,30 @@ impl Gfx {
                 Some((d.prog.0, self.shader_group(d, (*offs)?, ubuf.as_ref()?, &tex_of(b.tex).view)))
             })
             .collect();
-        // Filter `j` reads target `j % 2` (filter 0 reads the camera's image).
-        let filter_groups: Vec<wgpu::BindGroup> = filters
+        let filter_groups: Vec<Option<wgpu::BindGroup>> = ops
             .iter()
             .zip(&filter_offs)
-            .enumerate()
-            .filter_map(|(j, (d, offs))| Some(self.shader_group(d, *offs, ubuf.as_ref()?, &self.post_targets[j % 2].2)))
+            .map(|(op, offs)| match op {
+                PostOp::Filter { src, p, j, .. } => Some(self.shader_group(&posts[*p].draws[*j], (*offs)?, ubuf.as_ref()?, &self.post_targets[*src].2)),
+                PostOp::Draw { .. } => None,
+            })
             .collect();
+        let ready = ops.iter().zip(&filter_groups).all(|(op, g)| matches!(op, PostOp::Draw { .. }) || g.is_some());
 
-        let begin = |enc: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, stencil: &wgpu::TextureView| {
+        let begin = |enc: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, stencil: &wgpu::TextureView, load: Option<f64>| {
             enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: match load {
+                            None => wgpu::LoadOp::Load,
+                            Some(a) => wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a }),
+                        },
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: stencil,
@@ -1007,43 +1187,51 @@ impl Gfx {
             })
             .forget_lifetime()
         };
-        let filter_quad = |pass: &mut wgpu::RenderPass<'_>, j: usize| {
-            let d = &filters[j];
-            pass.set_pipeline(&self.programs[d.prog.0].pipelines[0]);
-            pass.set_stencil_reference(0);
-            pass.set_bind_group(0, &self.post_targets[j % 2].3, &[]);
-            pass.set_bind_group(1, &filter_groups[j], &[]);
-            pass.draw(full..full + 6, 0..1);
-        };
-        let ready = filter_groups.len() == filters.len();
-        if !filters.is_empty() {
+        if ready && !ops.is_empty() {
             let stencil = Self::stencil_view(&self.device, &mut self.stencil_post, tw, th);
-            // The game camera's image, at the letterboxed size.
-            {
-                let mut pass = begin(&mut enc, &self.post_targets[0].2, &stencil);
-                pass.set_viewport(0.0, 0.0, tw as f32, th as f32, 0.0, 1.0);
-                pass.set_vertex_buffer(0, self.vbuf.slice(..));
-                self.draw_batches(&mut pass, &batches[..split], &groups[..split]);
-            }
-            for j in 0..filters.len() - 1 {
-                if !ready {
-                    break;
+            for (op, g) in ops.iter().zip(&filter_groups) {
+                match op {
+                    PostOp::Draw { target, load, clear_alpha, range } => {
+                        let mut pass = begin(&mut enc, &self.post_targets[*target].2, &stencil, (!load).then_some(*clear_alpha));
+                        pass.set_viewport(0.0, 0.0, tw as f32, th as f32, 0.0, 1.0);
+                        pass.set_vertex_buffer(0, self.vbuf.slice(..));
+                        self.draw_batches(&mut pass, &batches[range.clone()], &groups[range.clone()]);
+                    }
+                    PostOp::Filter { src, dst, load, p, j } => {
+                        let Some(g) = g else { continue };
+                        let d = &posts[*p].draws[*j];
+                        // A layer's in-between targets (2, 3) start see-through, so
+                        // only what the layer drew covers the frame under it.
+                        let clear = if *dst >= 2 { 0.0 } else { 1.0 };
+                        let mut pass = begin(&mut enc, &self.post_targets[*dst].2, &stencil, (!load).then_some(clear));
+                        pass.set_viewport(0.0, 0.0, tw as f32, th as f32, 0.0, 1.0);
+                        pass.set_vertex_buffer(0, self.vbuf.slice(..));
+                        pass.set_pipeline(&self.programs[d.prog.0].pipelines[0]);
+                        pass.set_stencil_reference(0);
+                        pass.set_bind_group(0, &self.post_targets[*src].3, &[]);
+                        pass.set_bind_group(1, g, &[]);
+                        pass.draw(full..full + 6, 0..1);
+                    }
                 }
-                let mut pass = begin(&mut enc, &self.post_targets[(j + 1) % 2].2, &stencil);
-                pass.set_viewport(0.0, 0.0, tw as f32, th as f32, 0.0, 1.0);
-                pass.set_vertex_buffer(0, self.vbuf.slice(..));
-                filter_quad(&mut pass, j);
             }
         }
         {
             let stencil = Self::stencil_view(&self.device, &mut self.stencil_main, self.config.width.max(1), self.config.height.max(1));
-            let mut pass = begin(&mut enc, &view, &stencil);
+            let mut pass = begin(&mut enc, &view, &stencil, Some(1.0));
             pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
             pass.set_vertex_buffer(0, self.vbuf.slice(..));
-            if !filters.is_empty() && ready {
-                filter_quad(&mut pass, filters.len() - 1);
-            }
-            self.draw_batches(&mut pass, &batches[split..], &groups[split..]);
+            // The filtered frame so far, then what came after the last filter.
+            let rest = match (ready, base) {
+                (true, Some(b)) => {
+                    pass.set_pipeline(&self.pipelines[Blend::Normal as usize]);
+                    pass.set_stencil_reference(0);
+                    pass.set_bind_group(0, &self.post_targets[b].3, &[]);
+                    pass.draw(full..full + 6, 0..1);
+                    drawn
+                }
+                _ => 0,
+            };
+            self.draw_batches(&mut pass, &batches[rest..], &groups[rest..]);
         }
         self.batches = batches;
         let readback = if std::mem::take(&mut self.capture)

@@ -22,6 +22,9 @@ pub struct PlayRequest {
     pub playlist: Vec<String>,
     pub is_story: bool,
     pub level_id: Option<String>,
+    /// `targetInstrumental`: an alternate instrumental picked in freeplay
+    /// (`None` plays the chart's own).
+    pub instrumental: Option<String>,
 }
 
 /// Results of one song (or a whole week in story mode).

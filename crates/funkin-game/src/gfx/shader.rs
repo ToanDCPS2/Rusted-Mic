@@ -109,6 +109,10 @@ pub(super) fn compile(
         wgpu::BlendState { color: comp(F::One, F::One), alpha: comp(F::Zero, F::One) },
         wgpu::BlendState { color: comp(F::Dst, F::OneMinusSrcAlpha), alpha: comp(F::Zero, F::One) },
         wgpu::BlendState { color: comp(F::One, F::OneMinusSrc), alpha: comp(F::One, F::OneMinusSrcAlpha) },
+        wgpu::BlendState {
+            color: wgpu::BlendComponent { src_factor: F::One, dst_factor: F::One, operation: wgpu::BlendOperation::ReverseSubtract },
+            alpha: comp(F::Zero, F::One),
+        },
     ];
     let pipelines = blends
         .iter()

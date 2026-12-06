@@ -19,10 +19,11 @@ use crate::audio::{Audio, Pcm};
 use crate::gfx::ttf::TtfFont;
 use crate::gfx::{Color, Gfx, VIEW_W};
 use crate::play::format_thousands;
+use funkin_script::Value;
 
 use super::freeplay::BASE_LEVELS;
 use super::title::MENU_BPM;
-use super::{anim, screen_camera, smooth_lerp, MenuAction};
+use super::{anim, screen_camera, smooth_lerp, MenuAction, Music};
 
 /// `StoryMenuState.DEFAULT_BACKGROUND_COLOR`.
 const DEFAULT_BG: Color = [249.0 / 255.0, 207.0 / 255.0, 81.0 / 255.0, 1.0];
@@ -35,6 +36,9 @@ const WHITE: Color = [1.0, 1.0, 1.0, 1.0];
 /// `selectLevel`: the timer before the camera fade, and the fade itself.
 const CONFIRM_WAIT: f32 = 1.0;
 const CONFIRM_FADE: f32 = 0.2;
+/// Then `loadPlayState(.., shouldStopMusic)`: the music stops and this
+/// state's wipe out runs (unseen, over the black) before the song.
+const TRANS_OUT: f32 = 0.7;
 
 fn one() -> f32 {
     1.0
@@ -60,6 +64,8 @@ struct PropData {
     alpha: f32,
     #[serde(default)]
     flip_x: bool,
+    #[serde(default)]
+    flip_y: bool,
     #[serde(default = "one_f64")]
     dance_every: f64,
     #[serde(default)]
@@ -82,8 +88,14 @@ struct Level {
     target_y: f32,
     /// `getDifficulties()` limited to the default list ("For now, NO erect in story mode").
     diffs: Vec<String>,
-    /// `getSongDisplayNames`.
-    names: Vec<String>,
+    /// `getSongDisplayNames(difficulty)` for each of `diffs`.
+    names: HashMap<String, Vec<String>>,
+    /// `getSongs()`.
+    songs: Vec<String>,
+    /// `getTitle()`.
+    title_text: String,
+    /// `isUnlocked()`: a locked level can't be picked.
+    unlocked: bool,
     /// The first song's variation for each difficulty (`getFirstValidVariation`).
     variations: HashMap<String, String>,
     /// A solid colour background, or an image.
@@ -102,8 +114,11 @@ pub struct StoryMenu {
     selected: usize,
     diff: String,
     time: f32,
-    /// Shown props: their JSON (to reuse an unchanged prop, as `buildProps` does) and sprite.
-    props: Vec<(String, Actor)>,
+    /// Shown props: their JSON (to reuse an unchanged prop, as `buildProps` does),
+    /// sprite, and (for a prop with no starting animation) the bop count it
+    /// waits past: `dance(); animation.paused = true` holds its first frame
+    /// until the first beat.
+    props: Vec<(String, Actor, Option<u32>)>,
     prop_cache: HashMap<String, Actor>,
     last_step: Option<i64>,
     /// Background colour tween (`FlxTween.color`, 0.9 s quartOut): from, to, start.
@@ -127,24 +142,32 @@ pub struct StoryMenu {
     gfx_assets: Assets,
 }
 
+/// Whether `song` has `diff` in its default or erect variation (`hasDifficulty`).
+fn song_has_difficulty(registry: &SongRegistry, song: &str, diff: &str) -> bool {
+    [DEFAULT_VARIATION, "erect"].iter().any(|v| registry.load_metadata(song, v).is_ok_and(|m| m.play_data.difficulties.iter().any(|d| d == diff)))
+}
+
 impl StoryMenu {
     /// `remembered` is (`rememberedLevelId`, `rememberedDifficulty`);
     /// `scores` the saved level scores keyed `level:difficulty`.
     pub fn new(
         gfx: &mut Gfx,
         assets: &Assets,
+        audio: &Audio,
         registry: &SongRegistry,
         remembered: Option<(String, String)>,
         scores: HashMap<String, i64>,
+        flashing_lights: bool,
     ) -> Result<Self, String> {
-        // `listSortedLevelIds`: base levels first, then alphabetically; hidden ones left out.
-        let mut datas: Vec<LevelData> = registry.load_levels().into_iter().filter(|l| l.visible).collect();
+        // `listSortedLevelIds`: base levels first, then alphabetically.
+        let mut datas: Vec<LevelData> = registry.load_levels();
         datas.sort_by_key(|l| (BASE_LEVELS.iter().position(|b| *b == l.id).unwrap_or(BASE_LEVELS.len()), l.id.clone()));
-        if datas.is_empty() {
-            return Err("no levels in data/levels".into());
-        }
+        // Each level is a `Level`, or the level script extending it.
+        let ids: Vec<String> = datas.iter().map(|d| d.id.clone()).collect();
+        let (mut scripts, insts) = crate::scripting::Scripts::load_levels(assets, audio, &ids);
         let mut levels = Vec::new();
         for data in datas {
+            let Some(inst) = insts.get(&data.id).cloned() else { continue };
             let title = match Actor::image(gfx, assets, &data.id, &format!("default:{}", data.title_asset), None, true) {
                 Ok(t) => Some(t),
                 Err(e) => {
@@ -166,16 +189,53 @@ impl StoryMenu {
                     }
                 }
             }
-            diffs.retain(|d| DEFAULT_DIFFICULTY_LIST.contains(&d.as_str()));
-            diffs.sort_by_key(|d| DEFAULT_DIFFICULTY_LIST.iter().position(|x| x == d));
+            // `getDifficulties`: sorted defaults first, then alphabetically;
+            // only those every song of the level has.
+            diffs.sort_by_key(|d| (DEFAULT_DIFFICULTY_LIST.iter().position(|x| x == d).unwrap_or(usize::MAX), d.clone()));
+            for song in data.songs.iter().skip(1) {
+                if registry.load_metadata(song, DEFAULT_VARIATION).is_ok() {
+                    diffs.retain(|d| song_has_difficulty(registry, song, d));
+                }
+            }
             if diffs.is_empty() {
                 diffs.push(DEFAULT_DIFFICULTY.into());
             }
-            let names = data
+            let names: Vec<String> = data
                 .songs
                 .iter()
                 .map(|s| registry.load_metadata(s, DEFAULT_VARIATION).map(|m| m.song_name).unwrap_or_else(|_| "Unknown".into()))
                 .collect();
+            // What `Level` answers by default; a level script may override any of it.
+            let strs = |v: &[String]| Value::array(v.iter().map(|s| Value::str(s)).collect());
+            if let Value::Instance(i) = &inst {
+                let d = Value::object(vec![
+                    ("songs", strs(&data.songs)),
+                    ("title", Value::str(&data.name)),
+                    ("names", strs(&names)),
+                    ("visible", Value::Bool(data.visible)),
+                    ("difficulties", strs(&diffs)),
+                ]);
+                i.fields.borrow_mut().insert("_data".into(), d);
+            }
+            let list = |v: Value| -> Vec<String> {
+                match v {
+                    Value::Array(a) => a.borrow().iter().map(|x| x.to_string()).collect(),
+                    _ => Vec::new(),
+                }
+            };
+            if !scripts.call_in(None, None, audio, &inst, "isVisible", vec![]).truthy() {
+                continue;
+            }
+            // "For now, NO erect in story mode": the default difficulties only.
+            let diffs: Vec<String> = list(scripts.call_in(None, None, audio, &inst, "getDifficulties", vec![]))
+                .into_iter()
+                .filter(|d| DEFAULT_DIFFICULTY_LIST.contains(&d.as_str()))
+                .collect();
+            let names: HashMap<String, Vec<String>> =
+                diffs.iter().map(|d| (d.clone(), list(scripts.call_in(None, None, audio, &inst, "getSongDisplayNames", vec![Value::str(d)])))).collect();
+            let songs = list(scripts.call_in(None, None, audio, &inst, "getSongs", vec![]));
+            let title_text = scripts.call_in(None, None, audio, &inst, "getTitle", vec![]).to_string();
+            let unlocked = scripts.call_in(None, None, audio, &inst, "isUnlocked", vec![]).truthy();
             let props = match &data.props {
                 serde_json::Value::Array(a) => a
                     .iter()
@@ -190,7 +250,10 @@ impl StoryMenu {
                 _ => Vec::new(),
             };
             let color = if data.background.starts_with('#') { Some(parse_color(&data.background).unwrap_or(DEFAULT_BG)) } else { None };
-            levels.push(Level { data, title, y: BG_Y + BG_H + 10.0, target_y: 0.0, diffs, names, variations, color, props });
+            levels.push(Level { data, title, y: BG_Y + BG_H + 10.0, target_y: 0.0, diffs, names, songs, title_text, unlocked, variations, color, props });
+        }
+        if levels.is_empty() {
+            return Err("no levels in data/levels".into());
         }
         // Image backgrounds (levels whose `background` isn't a colour).
         let mut bg_images = HashMap::new();
@@ -232,7 +295,20 @@ impl StoryMenu {
 
         let mut diff_sprites = HashMap::new();
         for d in DEFAULT_DIFFICULTY_LIST {
-            match Actor::image(gfx, assets, d, &format!("default:storymenu/difficulties/{d}"), None, true) {
+            // An atlas (`<diff>.xml`) loops its `idle0` frames, with flashing lights on.
+            let spec = format!("default:storymenu/difficulties/{d}");
+            let animated = funkin_core::vfs::is_file(&assets.level_image(&spec, None, "xml"));
+            let sprite = if animated {
+                Actor::animated(gfx, assets, d, "sparrow", &spec, None, &[anim("idle", "idle0", 24.0, true, &[])], true).map(|mut a| {
+                    if flashing_lights {
+                        a.play("idle", true, false);
+                    }
+                    a
+                })
+            } else {
+                Actor::image(gfx, assets, d, &spec, None, true)
+            };
+            match sprite {
                 Ok(a) => {
                     diff_sprites.insert(d.to_owned(), a);
                 }
@@ -345,33 +421,40 @@ impl StoryMenu {
     /// build the others.
     fn update_props(&mut self, gfx: &mut Gfx) {
         let wanted = self.levels[self.selected].props.clone();
-        let mut old: Vec<Option<(String, Actor)>> = std::mem::take(&mut self.props).into_iter().map(Some).collect();
+        // A level without props leaves the last level's showing.
+        if wanted.is_empty() {
+            return;
+        }
+        let mut old: Vec<Option<(String, Actor, Option<u32>)>> = std::mem::take(&mut self.props).into_iter().map(Some).collect();
         for (i, (key, pd)) in wanted.iter().enumerate() {
-            let keep = old.get(i).and_then(|o| o.as_ref()).is_some_and(|(k, _)| k == key);
+            let keep = old.get(i).and_then(|o| o.as_ref()).is_some_and(|(k, _, _)| k == key);
             let actor = if keep {
-                old[i].take().map(|(_, a)| a)
+                old[i].take().map(|(_, a, h)| (a, h))
             } else if let Some(a) = self.prop_cache.remove(key) {
-                Some(a)
+                Some((a, None))
             } else {
                 match build_prop(gfx, &self.gfx_assets, pd) {
-                    Ok(a) => Some(a),
+                    Ok(a) => {
+                        let hold = pd.starting_animation.is_empty().then_some(a.bops);
+                        Some((a, hold))
+                    }
                     Err(e) => {
                         log::warn!("story prop {}: {e}", pd.asset_path);
                         None
                     }
                 }
             };
-            if let Some(mut a) = actor {
+            if let Some((mut a, hold)) = actor {
                 // Scaled about the centre (no updateHitbox), where Actor scales from the top-left.
                 let s = a.scale[0];
                 let hw = a.size()[0] / s.abs().max(1e-6);
                 a.x = pd.offsets[0] + VIEW_W * 0.25 * i as f32 + (hw - hw * s) / 2.0;
                 let hh = a.size()[1] / s.abs().max(1e-6);
                 a.y = pd.offsets[1] + (hh - hh * s) / 2.0;
-                self.props.push((key.clone(), a));
+                self.props.push((key.clone(), a, hold));
             }
         }
-        for (k, a) in old.into_iter().flatten() {
+        for (k, a, _) in old.into_iter().flatten() {
             self.prop_cache.insert(k, a);
         }
     }
@@ -402,17 +485,29 @@ impl StoryMenu {
                 self.change_level(gfx, audio, if code == KeyCode::ArrowUp { -1 } else { 1 });
                 self.change_difficulty(audio, 0);
             }
+            // FREEPLAY_JUMP_TO_TOP / _BOTTOM (`menu_key`'s F17 / F18):
+            // `changeLevel(±levelList.length)`, which wraps to the first or the last level.
+            KeyCode::F17 | KeyCode::F18 if self.selected_at.is_none() => {
+                let n = self.levels.len() as i32;
+                let target = if code == KeyCode::F17 { 0 } else { n - 1 };
+                self.change_level(gfx, audio, target - self.selected as i32);
+                self.change_difficulty(audio, 0);
+            }
             KeyCode::ArrowLeft | KeyCode::ArrowRight if self.selected_at.is_none() => {
                 self.change_difficulty(audio, if code == KeyCode::ArrowLeft { -1 } else { 1 });
             }
+            // selectLevel: a locked level only plays the cancel sound.
+            KeyCode::Enter if self.selected_at.is_none() && !self.levels[self.selected].unlocked => {
+                self.sfx(audio, &self.sfx_cancel, 1.0);
+            }
             KeyCode::Enter if self.selected_at.is_none() => {
-                // selectLevel.
                 self.sfx(audio, &self.sfx_confirm, 1.0);
                 self.selected_at = Some(self.time);
                 self.held = [false; 2];
-                for (_, p) in &mut self.props {
+                for (_, p, hold) in &mut self.props {
                     if p.has_anim("confirm") {
                         p.play("confirm", true, true);
+                        *hold = None;
                     }
                 }
             }
@@ -427,8 +522,18 @@ impl StoryMenu {
         MenuAction::None
     }
 
-    pub fn update(&mut self, dt: f32, music_ms: f64) -> MenuAction {
+    /// The mouse wheel: `changeLevel(-wheel)`, one level a notch.
+    pub fn wheel(&mut self, gfx: &mut Gfx, audio: &Audio, notches: f32) {
+        let amount = notches.clamp(-1.0, 1.0).round() as i32;
+        if amount != 0 && self.selected_at.is_none() && !self.exiting {
+            self.change_level(gfx, Some(audio), -amount);
+        }
+    }
+
+    pub fn update(&mut self, dt: f32, music_ms: f64, music: &mut Music) -> MenuAction {
         self.time += dt;
+        // The menu music comes back up to 0.8 (after the results screen's fade).
+        music.raise_to(0.8, 0.5 * dt);
         // highScoreLerp.
         self.score_lerp = smooth_lerp(self.score_lerp, self.high_score as f32, dt, 0.307);
         if (self.score_lerp - self.high_score as f32).abs() < 1.0 {
@@ -464,22 +569,29 @@ impl StoryMenu {
         if let Some(last) = self.last_step {
             if step > last {
                 for s in (last + 1)..=step.min(last + 4) {
-                    for (_, p) in &mut self.props {
+                    for (_, p, _) in &mut self.props {
                         p.on_step(s);
                     }
                 }
             }
         }
         self.last_step = Some(step);
-        for (_, p) in &mut self.props {
+        for (_, p, hold) in &mut self.props {
+            if hold.is_some_and(|b| p.bops <= b) {
+                continue;
+            }
+            *hold = None;
             p.update(dt);
         }
         if let Some(at) = self.selected_at {
-            if self.time - at >= CONFIRM_WAIT + CONFIRM_FADE {
+            if self.time - at >= CONFIRM_WAIT + CONFIRM_FADE && music.volume() > 0.0 {
+                music.fade(0.0, 0.0, 0.0);
+            }
+            if self.time - at >= CONFIRM_WAIT + CONFIRM_FADE + TRANS_OUT {
                 self.selected_at = None;
                 self.exiting = true;
                 let l = &self.levels[self.selected];
-                let mut songs = l.data.songs.clone();
+                let mut songs = l.songs.clone();
                 if songs.is_empty() {
                     return MenuAction::None;
                 }
@@ -491,6 +603,7 @@ impl StoryMenu {
                     playlist: songs,
                     is_story: true,
                     level_id: Some(l.data.id.clone()),
+                    instrumental: None,
                 });
             }
         }
@@ -534,12 +647,10 @@ impl StoryMenu {
 
         if let Some(f) = vcr {
             // Track list, centred text shifted left by a third of the screen:
-            // 'TRACKS\n\n' + the songs' display names as written. Its y is
+            // 'TRACKS\n\n' + getSongDisplayNames(difficulty), a line each. Its y is
             // `levelBackground.x + levelBackground.height + 100` (x, not y: 500).
             let mut lines = vec!["TRACKS".to_owned(), String::new()];
-            // A long name's parentheticals go on their own lines, as the
-            // original shows "SPAGHETTI (feat. j-hope of BTS) (Clean ver.)".
-            lines.extend(level.names.iter().flat_map(|n| n.replace(" (", "\n(").lines().map(str::to_owned).collect::<Vec<_>>()));
+            lines.extend(level.names.get(&self.diff).into_iter().flatten().flat_map(|n| n.lines().map(str::to_owned).collect::<Vec<_>>()));
             let widths: Vec<f32> = lines.iter().map(|s| f.width(gfx, s, 32.0)).collect();
             let w = widths.iter().cloned().fold(0.0, f32::max) + 4.0;
             let x = (VIEW_W - w) / 2.0 - VIEW_W * 0.33;
@@ -569,14 +680,14 @@ impl StoryMenu {
             _ => self.draw_bg(gfx, self.selected, 1.0),
         }
 
-        for (_, p) in &self.props {
+        for (_, p, _) in &self.props {
             p.draw(gfx, &cam);
         }
 
         if let Some(f) = vcr {
             let score = format!("LEVEL SCORE: {}", format_thousands(self.score_lerp.round() as i64));
             f.draw(gfx, &score, 10.0, 10.0, 32.0, WHITE);
-            let name = &level.data.name;
+            let name = &level.title_text;
             let w = f.width(gfx, name, 32.0) + 4.0;
             f.draw(gfx, name, VIEW_W - (w + 10.0), 10.0, 32.0, [1.0, 1.0, 1.0, 0.7]);
         }
@@ -604,6 +715,7 @@ fn build_prop(gfx: &mut Gfx, assets: &Assets, pd: &PropData) -> Result<Actor, St
     a.scale = [s, s];
     a.alpha = pd.alpha;
     a.flip_x = pd.flip_x;
+    a.flip_y = pd.flip_y;
     a.dance_every = pd.dance_every;
     if !pd.starting_animation.is_empty() && a.has_anim(&pd.starting_animation) {
         a.play(&pd.starting_animation, true, false);

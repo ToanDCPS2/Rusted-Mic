@@ -57,23 +57,43 @@ pub enum PlayEvent {
         /// Signed timing error in ms (positive = late).
         timing_ms: i32,
         score: i32,
-        combo: u32,
+        /// The event's `comboCount`: the combo before the hit, plus one if scoreable.
+        combo_count: u32,
+        /// The event's `healthChange` and `isComboBreak`.
+        health_change: f64,
+        combo_break: bool,
+        /// Counts toward the score (`note.scoreable`).
+        scoreable: bool,
     },
+    /// Nothing is scored yet: `resolve` (or the frontend, after the script
+    /// event) applies it, as `PlayState.onNoteMiss` does after `NOTE_MISS`.
     NoteMiss {
         index: usize,
         direction: NoteDirection,
+        /// The event's `comboCount`: the combo before the miss.
+        combo_count: u32,
+        /// The event's `healthChange`.
+        health_change: f64,
     },
     /// A key was pressed with nothing to hit (penalized unless ghost tapping).
     GhostMiss {
         direction: NoteDirection,
         has_possible_notes: bool,
         penalized: bool,
+        /// The event's `healthChange` and `scoreChange`.
+        health_change: f64,
+        score_change: f64,
     },
     HoldDropped {
         index: usize,
         direction: NoteDirection,
         remaining_ms: f64,
         penalized: bool,
+        /// The event's `comboCount`: the combo before the drop.
+        combo_count: u32,
+        /// The event's `healthChange` and `score`.
+        health_change: f64,
+        score_change: f64,
     },
     HoldFinished {
         side: Side,
@@ -257,7 +277,7 @@ impl PlaySession {
             return;
         }
         let notes_in_range = self.player.notes_may_hit(pos);
-        let mut by_dir: [Vec<usize>; KEY_COUNT] = Default::default();
+        let mut by_dir: [Vec<usize>; MAX_KEY_COUNT] = Default::default();
         for &i in &notes_in_range {
             by_dir[self.player.notes[i].direction.index()].push(i);
         }
@@ -275,14 +295,12 @@ impl PlaySession {
             let candidates = &mut by_dir[dir.index()];
             if candidates.is_empty() {
                 let penalize = !self.config.ghost_tapping || !self.player.may_ghost_tap(pos);
-                if penalize {
-                    self.health += HEALTH_GHOST_MISS_PENALTY;
-                    self.song_score += SCORE_GHOST_MISS_PENALTY;
-                }
                 out.push(PlayEvent::GhostMiss {
                     direction: dir,
                     has_possible_notes: !notes_in_range.is_empty(),
                     penalized: penalize,
+                    health_change: HEALTH_GHOST_MISS_PENALTY,
+                    score_change: SCORE_GHOST_MISS_PENALTY,
                 });
                 continue;
             }
@@ -300,6 +318,47 @@ impl PlaySession {
         }
     }
 
+    /// `PlayState.goodNoteHit(note, input)` from a script's own input handling:
+    /// player note `idx`, pressed at song time `input_time`.
+    pub fn script_note_hit(&mut self, idx: usize, input_time: f64, out: &mut Vec<PlayEvent>) {
+        let pos = self.conductor.song_position;
+        let Some(n) = self.player.notes.get(idx) else { return };
+        if n.has_been_hit || n.handled_miss {
+            return;
+        }
+        self.good_note_hit(idx, input_time, pos, out);
+    }
+
+    /// `PlayState.ghostNoteMiss(direction, hasPossibleNotes)` from a script.
+    pub fn script_ghost_miss(&mut self, dir: NoteDirection, has_possible_notes: bool, out: &mut Vec<PlayEvent>) {
+        let pos = self.conductor.song_position;
+        let penalize = !self.config.ghost_tapping || !self.player.may_ghost_tap(pos);
+        out.push(PlayEvent::GhostMiss {
+            direction: dir,
+            has_possible_notes,
+            penalized: penalize,
+            health_change: HEALTH_GHOST_MISS_PENALTY,
+            score_change: SCORE_GHOST_MISS_PENALTY,
+        });
+    }
+
+    /// Drop the queued key presses and releases (a script took over input:
+    /// `inputPressQueue = []`).
+    pub fn clear_inputs(&mut self) {
+        self.inputs.clear();
+    }
+
+    /// `strumline.applyNoteData(notes)` on side `player` with `keys` lanes; the
+    /// tallies count the player's scoreable notes again.
+    pub fn apply_note_data(&mut self, player: bool, notes: Vec<(SongNoteData, NoteKindFlags)>, keys: usize) {
+        if player {
+            self.tallies.total_notes = notes.iter().filter(|(_, f)| f.scoreable).count() as u32;
+            self.player.apply_note_data(notes, keys);
+        } else {
+            self.opponent.apply_note_data(notes, keys);
+        }
+    }
+
     /// Port of `goodNoteHit`.
     fn good_note_hit(&mut self, idx: usize, input_time: f64, pos: f64, out: &mut Vec<PlayEvent>) {
         let note_time = self.player.notes[idx].strum_time();
@@ -312,15 +371,7 @@ impl PlaySession {
         self.player.notes[idx].kept = judgement.is_combo_break();
         let note = &self.player.notes[idx];
         let (direction, scoreable) = (note.direction, note.flags.scoreable);
-        if scoreable {
-            self.tallies.total_notes_hit += 1;
-            self.apply_score(
-                score as f64,
-                Some(judgement),
-                judgement.health_change(),
-                judgement.is_combo_break(),
-            );
-        }
+        let combo_count = self.tallies.combo + scoreable as u32;
         out.push(PlayEvent::NoteHit {
             side: Side::Player,
             index: idx,
@@ -328,12 +379,50 @@ impl PlaySession {
             judgement: Some(judgement),
             timing_ms: diff,
             score,
-            combo: self.tallies.combo,
+            combo_count,
+            health_change: judgement.health_change(),
+            combo_break: judgement.is_combo_break(),
+            scoreable,
         });
     }
 
+    /// Score an event the way `PlayState` does when no script changed or
+    /// cancelled it (`goodNoteHit`, `onNoteMiss`, a hold drop, `ghostNoteMiss`).
+    pub fn resolve(&mut self, ev: &PlayEvent) {
+        match *ev {
+            PlayEvent::NoteHit { side: Side::Player, judgement: Some(j), score, health_change, combo_break, scoreable, .. } => {
+                self.score_hit(scoreable, score as f64, j, health_change, combo_break);
+            }
+            PlayEvent::NoteMiss { health_change, .. } => self.score_miss(health_change),
+            PlayEvent::HoldDropped { penalized: true, health_change, score_change, .. } => {
+                self.apply_score(score_change, None, health_change, true);
+            }
+            PlayEvent::GhostMiss { penalized: true, health_change, score_change, .. } => {
+                self.health += health_change;
+                self.song_score += score_change;
+            }
+            _ => {}
+        }
+    }
+
+    /// `goodNoteHit`'s scoring: a scoreable note counts and `applyScore`s.
+    pub fn score_hit(&mut self, scoreable: bool, score: f64, judgement: Judgement, health_change: f64, combo_break: bool) {
+        if scoreable {
+            self.tallies.total_notes_hit += 1;
+            self.apply_score(score, Some(judgement), health_change, combo_break);
+        }
+    }
+
+    /// `onNoteMiss`'s scoring (skipped in botplay).
+    pub fn score_miss(&mut self, health_change: f64) {
+        if !self.config.botplay {
+            let miss = scoring::miss_score(self.config.scoring) as f64;
+            self.apply_score(miss, Some(Judgement::Miss), health_change, true);
+        }
+    }
+
     /// Port of `applyScore`.
-    fn apply_score(
+    pub fn apply_score(
         &mut self,
         score: f64,
         judgement: Option<Judgement>,
@@ -368,7 +457,10 @@ impl PlaySession {
                     judgement: None,
                     timing_ms: 0,
                     score: 0,
-                    combo: 0,
+                    combo_count: 0,
+                    health_change: 0.0,
+                    combo_break: false,
+                    scoreable: false,
                 });
             }
             let n = &mut self.opponent.notes[i];
@@ -396,7 +488,10 @@ impl PlaySession {
                     judgement: None,
                     timing_ms: 0,
                     score: 0,
-                    combo: self.tallies.combo,
+                    combo_count: 0,
+                    health_change: 0.0,
+                    combo_break: false,
+                    scoreable: false,
                 });
             }
             if !r.cont {
@@ -405,15 +500,12 @@ impl PlaySession {
             let n = &mut self.player.notes[i];
             if n.has_missed && !n.handled_miss {
                 n.handled_miss = true;
-                let (direction, scoreable) = (n.direction, n.flags.scoreable);
-                if !botplay && scoreable {
-                    // onNoteMiss
-                    let miss = scoring::miss_score(self.config.scoring) as f64;
-                    self.apply_score(miss, Some(Judgement::Miss), HEALTH_MISS_PENALTY, true);
-                }
+                let direction = n.direction;
                 out.push(PlayEvent::NoteMiss {
                     index: i,
                     direction,
+                    combo_count: self.tallies.combo,
+                    health_change: HEALTH_MISS_PENALTY,
                 });
             }
         }
@@ -434,16 +526,16 @@ impl PlaySession {
                 h.handled_miss = true;
                 let remaining = h.sustain_length;
                 let hit = h.hit_note;
-                let mut penalized = false;
+                let combo_count = self.tallies.combo;
+                let (mut penalized, mut health_change, mut score_change) = (false, 0.0, 0.0);
                 if !botplay && scoreable && remaining > HOLD_DROP_PENALTY_THRESHOLD_MS {
                     let remaining_sec = remaining / MS_PER_SEC;
                     let uncapped = remaining_sec * HEALTH_HOLD_DROP_PENALTY_PER_SECOND;
                     // If the head was missed, don't penalize again on top of that.
                     let max =
                         HEALTH_HOLD_DROP_PENALTY_MAX - if hit { -HEALTH_MISS_PENALTY } else { 0.0 };
-                    let health_change = uncapped.clamp(max.min(0.0), 0.0);
-                    let score_change = SCORE_HOLD_DROP_PENALTY_PER_SECOND * remaining_sec;
-                    self.apply_score(score_change, None, health_change, true);
+                    health_change = uncapped.clamp(max.min(0.0), 0.0);
+                    score_change = SCORE_HOLD_DROP_PENALTY_PER_SECOND * remaining_sec;
                     penalized = true;
                 }
                 out.push(PlayEvent::HoldDropped {
@@ -451,6 +543,9 @@ impl PlaySession {
                     direction,
                     remaining_ms: remaining,
                     penalized,
+                    combo_count,
+                    health_change,
+                    score_change,
                 });
             }
         }
@@ -485,7 +580,11 @@ mod tests {
         let mut out = Vec::new();
         let mut t = s.last_position.unwrap_or(0.0);
         while t <= until {
+            let from = out.len();
             s.update(t, &mut out);
+            for e in out[from..].to_vec() {
+                s.resolve(&e);
+            }
             t += 1000.0 / 240.0;
         }
         out

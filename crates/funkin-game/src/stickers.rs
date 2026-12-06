@@ -157,8 +157,9 @@ impl Stickers {
             stickers.swap(i, j);
         }
         let mut last = new_sticker(pick(&textures).unwrap());
-        last.x = ((WIDTH - last.w) / 2.0).floor();
-        last.y = ((HEIGHT - last.h) / 2.0).floor();
+        // screenCenter(): not rounded.
+        last.x = (WIDTH - last.w) / 2.0;
+        last.y = (HEIGHT - last.h) / 2.0;
         stickers.push(last);
         let n = stickers.len() as f32;
         for (i, s) in stickers.iter_mut().enumerate() {

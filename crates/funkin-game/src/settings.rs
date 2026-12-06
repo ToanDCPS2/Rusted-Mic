@@ -37,10 +37,21 @@ pub struct Settings {
     pub hide_opponent_notes: bool,
     /// New on desktop: pressing a key with no note to hit isn't penalized.
     pub ghost_tapping: bool,
-    /// New: Psych Engine's song time bar at the top of the screen.
-    pub psych_time_bar: bool,
-    /// New: Psych Engine's health bar, in the characters' colours.
-    pub psych_health_bar: bool,
+    /// New: Psych Engine's HUD (its time bar at the top, its health bar in
+    /// the characters' colours). Not with another engine's HUD.
+    pub psych_hud: bool,
+    /// New: Leather Engine's HUD (time bar with the song name, "<  Score ~
+    /// Misses ~ Accuracy ~ rank  >", side ratings). Not with another engine's HUD.
+    pub leather_hud: bool,
+    /// New: Forever Engine's HUD ("Score • Accuracy • Combo Breaks • Rank",
+    /// the song title and engine mark, its strumlines and popups). Not with
+    /// another engine's HUD.
+    pub forever_hud: bool,
+    /// Before 0.3.2: the two halves of the Psych Engine HUD (read, then dropped).
+    #[serde(skip_serializing)]
+    psych_time_bar: bool,
+    #[serde(skip_serializing)]
+    psych_health_bar: bool,
     /// Percent (0..=100).
     pub strumline_background: i32,
     /// New: splashes on sick hits (V-Slice's `Strumline.showNotesplash`).
@@ -73,6 +84,8 @@ pub struct Settings {
     pub gamepad_controls: Option<BTreeMap<String, Vec<String>>>,
     /// Discord application id for Rich Presence (see `discord.rs`).
     pub discord_app_id: String,
+    /// New: open the launcher (mods and settings) before the game.
+    pub show_launcher: bool,
 }
 
 impl Default for Settings {
@@ -83,6 +96,9 @@ impl Default for Settings {
             middlescroll: false,
             hide_opponent_notes: false,
             ghost_tapping: false,
+            psych_hud: false,
+            leather_hud: false,
+            forever_hud: false,
             psych_time_bar: false,
             psych_health_bar: false,
             strumline_background: 0,
@@ -108,6 +124,7 @@ impl Default for Settings {
             controls: Controls::default(),
             gamepad_controls: None,
             discord_app_id: String::new(),
+            show_launcher: true,
         }
     }
 }
@@ -165,7 +182,19 @@ impl Settings {
         }
     }
 
-    fn clamp(&mut self) {
+    pub(crate) fn clamp(&mut self) {
+        // The old split options become the one Psych Engine HUD.
+        if std::mem::take(&mut self.psych_time_bar) | std::mem::take(&mut self.psych_health_bar) {
+            self.psych_hud = true;
+        }
+        // One HUD at a time.
+        if self.psych_hud {
+            self.leather_hud = false;
+            self.forever_hud = false;
+        }
+        if self.leather_hud {
+            self.forever_hud = false;
+        }
         self.strumline_background = self.strumline_background.clamp(0, 100);
         self.debug_display_bg = self.debug_display_bg.clamp(0, 100);
         self.framerate = self.framerate.clamp(30, 500);
@@ -211,8 +240,8 @@ pub enum Control {
     VolumeUp,
     VolumeDown,
     VolumeMute,
-    /// Debug menu / chart editor / stage editor: listed and rebindable as in
-    /// the original, but there are no editors to open.
+    /// Debug menu / chart editor / stage editor, as in the original. The
+    /// debug menu opens the chart editor; there is no stage editor.
     DebugMenu,
     DebugChart,
     DebugStage,
@@ -519,6 +548,19 @@ mod tests {
         c.binds.insert(Control::Reset, vec![a]);
         c.pad.insert(Control::Reset, vec![]);
         assert!(!c.is(Control::Reset, a));
+    }
+
+    #[test]
+    fn old_psych_bars_become_psych_hud() {
+        let mut s: Settings = serde_json::from_str(r#"{"psych_health_bar": true, "leather_hud": true}"#).unwrap();
+        s.clamp();
+        assert!(s.psych_hud);
+        assert!(!s.leather_hud, "only one HUD style at a time");
+        let mut s: Settings = serde_json::from_str(r#"{"leather_hud": true, "forever_hud": true}"#).unwrap();
+        s.clamp();
+        assert!(s.leather_hud && !s.forever_hud);
+        let out = serde_json::to_string(&s).unwrap();
+        assert!(!out.contains("psych_health_bar") && !out.contains("psych_time_bar"));
     }
 
     #[test]

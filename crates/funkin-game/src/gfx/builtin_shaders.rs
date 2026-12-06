@@ -365,8 +365,32 @@ pub const OVERLAY_BLEND_SHADER: &str = r#"
 
     "#;
 
+/// `TextureSwap`.
+pub const TEXTURE_SWAP_SHADER: &str = r#"
+        #pragma header
+
+        uniform sampler2D image;
+        uniform float fadeAmount;
+
+        void main()
+        {
+            vec4 tex = flixel_texture2D(bitmap, openfl_TextureCoordv);
+            vec4 tex2 = flixel_texture2D(image, openfl_TextureCoordv);
+
+            vec4 finalColor = mix(tex, vec4(tex2.rgb, tex.a), fadeAmount);
+
+            gl_FragColor = finalColor;
+        }
+    "#;
+
 #[cfg(test)]
-pub const ALL: &[(&str, &str)] = &[("DropShadowShader", DROP_SHADOW_SHADER), ("SserafimShader", SSERAFIM_SHADER), ("OverlayBlend", OVERLAY_BLEND_SHADER), ("HSV", HSV_SHADER)];
+pub const ALL: &[(&str, &str)] = &[
+    ("DropShadowShader", DROP_SHADOW_SHADER),
+    ("SserafimShader", SSERAFIM_SHADER),
+    ("OverlayBlend", OVERLAY_BLEND_SHADER),
+    ("TextureSwap", TEXTURE_SWAP_SHADER),
+    ("HSV", HSV_SHADER),
+];
 
 /// Hue / saturation / value adjust, like the original's `HSVShader` (notes'
 /// `desaturate()`) and `ColorSwap` (the title screen's hue shift). `hue` is

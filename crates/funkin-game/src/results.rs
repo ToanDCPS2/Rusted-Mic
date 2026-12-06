@@ -41,6 +41,9 @@ pub struct ResultsParams {
     pub prev_rank: Option<ScoringRank>,
     /// Not practice mode or bot play.
     pub score_valid: bool,
+    /// Story mode with a character newly unlocked (`hasNewCharacter`): the
+    /// same fade as a rank-up, then `CharacterUnlockState`.
+    pub new_character: bool,
 }
 
 /// Where the results screen goes when it's left.
@@ -1178,7 +1181,7 @@ impl Results {
         if music.playing() {
             music.fade(1.0, 0.0, 0.8);
         }
-        let rank_up = !self.params.story && self.params.score_valid && self.params.prev_rank.is_none_or(|p| self.rank > p);
+        let rank_up = if self.params.story { self.params.new_character } else { self.params.score_valid && self.params.prev_rank.is_none_or(|p| self.rank > p) };
         if rank_up {
             self.exiting = Some(ResultsExit::RankUp);
             self.rank_bg_tween = Some(self.t);

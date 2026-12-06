@@ -3,17 +3,18 @@
 //! menu music with fades, flashes).
 
 mod album_roll;
-mod bf_card;
+mod backing_card;
 pub mod char_select;
 pub mod credits;
+pub mod debug_menu;
 pub mod mods;
 pub mod freeplay;
 pub mod main_menu;
 pub mod options;
-mod pico_card;
 pub mod players;
 pub mod story;
 pub mod title;
+pub mod unlock;
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -37,7 +38,6 @@ pub struct Fonts {
     /// `VCR OSD Mono` and `5by7`, if the import extracted them.
     pub vcr: Option<TtfFont>,
     pub five_by_seven: Option<TtfFont>,
-    pub five_by_seven_bold: Option<TtfFont>,
 }
 
 impl Fonts {
@@ -76,8 +76,16 @@ pub enum MenuAction {
     /// Tab on the main menu: the mod list, over it.
     OpenMods,
     CloseMods,
+    /// The mods folder changed (a Psych mod was converted): rescan it.
+    ReloadMods,
     /// Save data was cleared: restart from the title (`InitState`).
     Restart,
+    /// After the title's wipe out: the main menu (and its wipe in).
+    MainMenuNow,
+    /// After the options' wipe out: `InitState` again.
+    RestartNow,
+    /// The next `CharacterUnlockState`, or the story menu after the last.
+    UnlockNext,
     Play(funkin_core::state::PlayRequest),
     /// Freeplay → character select, starting on this character.
     OpenCharSelect(String),
@@ -180,12 +188,19 @@ pub struct Music {
     fade: Option<(f32, f32, Instant, f32)>,
     /// Song-preview envelope: fade in/out over 2 s at each end of the loop.
     preview: Option<f32>,
+    /// A fade of the preview's peak volume (from, to, start, seconds).
+    peak_fade: Option<(f32, f32, Instant, f32)>,
     cache: HashMap<String, Arc<Track>>,
+    /// The ease of the running volume fade (linear when None).
+    fade_ease: Option<&'static str>,
+    /// `music.pitch` and a tween of it (from, to, start, seconds, ease).
+    pitch: f32,
+    pitch_tween: Option<(f32, f32, Instant, f32, &'static str)>,
 }
 
 impl Default for Music {
     fn default() -> Self {
-        Self { id: String::new(), track: None, loop_ms: (0.0, 0.0), volume: 0.0, fade: None, preview: None, cache: HashMap::new() }
+        Self { id: String::new(), track: None, loop_ms: (0.0, 0.0), volume: 0.0, fade: None, preview: None, peak_fade: None, cache: HashMap::new(), fade_ease: None, pitch: 1.0, pitch_tween: None }
     }
 }
 
@@ -230,6 +245,9 @@ impl Music {
         self.volume = 0.0;
         self.fade = None;
         self.preview = None;
+        self.peak_fade = None;
+        self.pitch = 1.0;
+        self.pitch_tween = None;
     }
 
     /// A freeplay song preview: loops `[a, b)` with 2 s fades at either end.
@@ -275,12 +293,45 @@ impl Music {
         self.id.clear();
         self.preview = None;
         self.fade = None;
+        self.pitch_tween = None;
+        if self.pitch != 1.0 {
+            self.pitch = 1.0;
+            audio.set_pitch(1.0);
+        }
+    }
+
+    /// `if (volume < limit) volume += step`, unless a fade is running.
+    pub fn raise_to(&mut self, limit: f32, step: f32) {
+        if self.fade.is_none() && self.preview.is_none() && self.track.is_some() && self.volume < limit {
+            self.volume += step;
+        }
+    }
+
+    /// A script's `FlxG.sound.music.fadeIn` / `fadeOut` (`from` = the current
+    /// volume when `None`); on a song preview it fades the preview's volume.
+    pub fn fade_to(&mut self, from: Option<f32>, to: f32, dur: f32) {
+        match self.preview {
+            Some(peak) => self.peak_fade = Some((from.unwrap_or(peak), to, Instant::now(), dur)),
+            None => self.fade(from.unwrap_or(self.volume), to, dur),
+        }
     }
 
     /// `fadeIn(duration, from, to)`.
     pub fn fade(&mut self, from: f32, to: f32, dur: f32) {
         self.volume = from;
         self.fade = Some((from, to, Instant::now(), dur));
+        self.fade_ease = None;
+    }
+
+    /// `FlxTween.tween(music, {volume: to}, dur, {ease})`.
+    pub fn fade_eased(&mut self, to: f32, dur: f32, ease: &'static str) {
+        self.fade(self.volume, to, dur);
+        self.fade_ease = Some(ease);
+    }
+
+    /// `FlxTween.tween(music, {pitch: to}, dur, {ease})`.
+    pub fn pitch_to(&mut self, to: f32, dur: f32, ease: &'static str) {
+        self.pitch_tween = Some((self.pitch, to, Instant::now(), dur, ease));
     }
 
     /// The music position (ms, counting up through loops) audible now.
@@ -291,11 +342,27 @@ impl Music {
     /// Apply fades; call once per frame.
     pub fn update(&mut self, audio: &Audio) {
         let Some(t) = &self.track else { return };
+        if let Some((from, to, at, dur, ease)) = self.pitch_tween {
+            let k = (at.elapsed().as_secs_f32() / dur.max(1e-3)).min(1.0);
+            self.pitch = from + (to - from) * funkin_core::camera::ease(ease, k as f64) as f32;
+            audio.set_pitch(self.pitch);
+            if k >= 1.0 {
+                self.pitch_tween = None;
+            }
+        }
         if let Some((from, to, at, dur)) = self.fade {
             let k = (at.elapsed().as_secs_f32() / dur.max(1e-3)).min(1.0);
-            self.volume = from + (to - from) * k;
+            let e = self.fade_ease.map_or(k, |e| funkin_core::camera::ease(e, k as f64) as f32);
+            self.volume = from + (to - from) * e;
             if k >= 1.0 {
                 self.fade = None;
+            }
+        }
+        if let (Some((from, to, at, dur)), Some(_)) = (self.peak_fade, self.preview) {
+            let k = (at.elapsed().as_secs_f32() / dur.max(1e-3)).min(1.0);
+            self.preview = Some(from + (to - from) * k);
+            if k >= 1.0 {
+                self.peak_fade = None;
             }
         }
         let mut v = self.volume;
