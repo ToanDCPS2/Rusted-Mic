@@ -10,7 +10,7 @@ charts with the original judgement, scoring, menus and options.
 > videos. On first launch Rusted Mic asks for the folder of your installation
 > (itch.io or a self-built copy, version 0.8.x) and packs its `assets`
 > folder into `assets.pak` next to the executable. Without it the game will not
-> start. Get the game on Steam or
+> start. Get the game on
 > [itch.io](https://ninja-muffin24.itch.io/funkin), or build it from the
 > [official source](https://github.com/FunkinCrew/Funkin).
 
